@@ -2979,8 +2979,15 @@ class UpdateBadge(QWidget):
         self.shown_p = 0.0
         self._sig = ""
         self.timer = QTimer(self, interval=33)
-        self.timer.timeout.connect(self._tick)
+        self.timer.timeout.connect(self._tick)      # идёт только пока плашку видно (см. show/hide)
+
+    def showEvent(self, e):
         self.timer.start()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        self.timer.stop()                           # медиатека закрыта — 30 раз в секунду незачем
+        super().hideEvent(e)
 
     def owner(self):
         return self.win.real_owner

@@ -2972,7 +2972,7 @@ class Mp3Widget(QWidget):
         def status(text):
             self.flash(text.upper(), 5.0)
             if hasattr(self, "tray") and self.tray.isVisible():
-                self.tray.setToolTip(text[:120])
+                self.set_tray_tip(text)
 
         def done(report, _res):
             self._shell_check = None
@@ -3487,7 +3487,15 @@ class Mp3Widget(QWidget):
             t = f"{self.artist} — {self.title}" if self.artist else (self.title or APP_TITLE)
             if self.__dict__.get("dl_pct") is not None:
                 t = f"⬇ {int(self.dl_pct)}% {self.dl_title}\n" + t
-            self.tray.setToolTip(t[:120])
+            self.set_tray_tip(t)
+
+    def set_tray_tip(self, text):
+        """Подсказку значка в трее обновляет Проводник — дёргаем его, только если текст правда другой
+        (при скачивании прогресс приходит десятки раз в секунду)."""
+        text = text[:120]
+        if text != self.__dict__.get("_tray_tip"):
+            self._tray_tip = text
+            self.tray.setToolTip(text)
 
     # ------------------------------------------------------------ painting
     def paintEvent(self, _e):
@@ -4768,7 +4776,7 @@ class Mp3Widget(QWidget):
             a.setToolTip("Только для игр в окне на весь экран (без рамки). В полноэкранном режиме Direct3D "
                          "окна поверх игры не видно.\nВ некоторых играх окно поверх может немного снизить FPS.")
 
-        st_m.addAction("🩺  Почему грузится Проводник? (проверка 25 с)", self.check_shell_load)
+        st_m.addAction("🩺  Почему грузится Проводник? (проверка 30 с)", self.check_shell_load)
         self.act_dc = st_m.addAction("🎮  Показывать в Discord (Music → Discord)", self.toggle_discord_link)
         self.act_dc.setCheckable(True)
         self.assoc_menu = st_m.addMenu("🔗  Открывать музыку в MP3 Плеере")

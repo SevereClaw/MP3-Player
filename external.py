@@ -64,8 +64,7 @@ async def _thumb(props):
     return _ibuffer_bytes(res)
 
 
-async def _read(want_thumb_for):
-    mgr = await MediaManager.request_async()
+async def _read(mgr, want_thumb_for):
     out = []
     for s in mgr.get_sessions():
         kind = app_kind(s.source_app_user_model_id)
@@ -109,8 +108,7 @@ async def _read(want_thumb_for):
     return out
 
 
-async def _command(aumid, cmd, arg=None):
-    mgr = await MediaManager.request_async()
+async def _command(mgr, aumid, cmd, arg=None):
     for s in mgr.get_sessions():
         if s.source_app_user_model_id != aumid:
             continue
@@ -127,9 +125,63 @@ async def _command(aumid, cmd, arg=None):
         return
 
 
+class _Bridge:
+    """Один фоновый поток с одним циклом asyncio и одним менеджером медиасессий на всю работу плеера.
+
+    Раньше каждую секунду запускался новый поток, новый цикл и новый
+    GlobalSystemMediaTransportControlsSessionManager. Медиасессии Windows обслуживает Проводник
+    (explorer.exe), и каждое такое подключение оставляло в нём след: за несколько часов
+    Проводник начинал заметно есть процессор, а плеер — тормозить."""
+
+    def __init__(self):
+        self._loop = None
+        self._mgr = None
+        self._lock = threading.Lock()
+
+    def _ensure_loop(self):
+        with self._lock:
+            if self._loop is not None:
+                return self._loop
+            ready = threading.Event()
+
+            def main():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                ready.set()
+                loop.run_forever()
+            threading.Thread(target=main, daemon=True, name="media-sessions").start()
+            ready.wait(5)
+            return self._loop
+
+    async def _manager(self):
+        if self._mgr is None:
+            self._mgr = await MediaManager.request_async()
+        return self._mgr
+
+    async def _with_mgr(self, fn, *args):
+        mgr = await self._manager()
+        try:
+            return await fn(mgr, *args)
+        except Exception:
+            self._mgr = None                 # Проводник перезапустился — в следующий раз подключимся заново
+            raise
+
+    def call(self, fn, *args, timeout=None):
+        """Выполнить корутину fn(mgr, *args) в фоновом цикле. С timeout — дождаться ответа."""
+        loop = self._ensure_loop()
+        if loop is None:
+            raise RuntimeError("нет цикла медиасессий")
+        fut = asyncio.run_coroutine_threadsafe(self._with_mgr(fn, *args), loop)
+        return fut.result(timeout) if timeout is not None else fut
+
+
+_bridge = _Bridge()
+
+
 def _run(aumid, cmd, arg=None):
     try:
-        asyncio.run(_command(aumid, cmd, arg))
+        _bridge.call(_command, aumid, cmd, arg)        # не ждём: команда уйдёт в фоновый цикл
     except Exception:
         pass
 
@@ -247,6 +299,7 @@ class Watcher(QObject):
         self.lyrics = None
         self._base = (0.0, time.monotonic())
         self._busy = False
+        self._busy_t = 0.0
         self._first = True
         self._own_was = False
         self._own_t = 0.0                   # когда последний раз играл наш плеер
@@ -297,21 +350,39 @@ class Watcher(QObject):
                 self.pause_external()                        # включили наш плеер — Spotify на паузу
             self._own_t = time.monotonic()
         self._own_was = playing
+        if self._busy and time.monotonic() - self._busy_t > 20:
+            self._busy = False                       # ответ так и не пришёл — подключимся заново
+            _bridge._mgr = None
         if self._busy or not (self.enabled() or self.owner.cfg.get("ext_stats", True)):
             return
-        self._busy = True
+        self._busy, self._busy_t = True, time.monotonic()
         want = set(self._thumb_want)
+        try:
+            fut = _bridge.call(_read, want)
+        except Exception:
+            self._busy = False
+            return
 
-        def work():
+        def done(f):
             try:
-                res = asyncio.run(_read(want))
+                res = f.result()
             except Exception:
                 res = []
-            self.sig.got.emit(res)
-        threading.Thread(target=work, daemon=True).start()
+            self.sig.got.emit(res)                   # сигнал Qt сам доставит ответ в главный поток
+        fut.add_done_callback(done)
+
+    def _pace(self):
+        """Раз в секунду — только пока открыта медиатека (там видно трек Spotify / Яндекса);
+        иначе раз в 3 секунды: этого хватает для «Итогов» и чтобы поставить наш плеер на паузу."""
+        lib = getattr(self.owner, "__dict__", {}).get("library_win")
+        shown = lib is not None and lib.isVisible() and not lib.isMinimized()
+        ms = 1000 if shown else 3000
+        if self.timer.interval() != ms:
+            self.timer.setInterval(ms)
 
     def _on_poll(self, sessions):
         self._busy = False
+        self._pace()
         now = time.monotonic()
         first, self._first = self._first, False
         for s in sessions:
@@ -440,7 +511,7 @@ class Watcher(QObject):
         elif cmd == "seek":
             self._base = (float(arg), now)
         aumid = s["aumid"]
-        threading.Thread(target=_run, args=(aumid, cmd, arg), daemon=True).start()
+        _run(aumid, cmd, arg)
 
     def pause_external(self):
         """Наш плеер начал играть — поставить Spotify / Яндекс на паузу."""
@@ -448,7 +519,7 @@ class Watcher(QObject):
         if s and s["playing"] and HAS_SMTC:
             s["playing"] = False
             self._was_playing[s["aumid"]] = False
-            threading.Thread(target=_run, args=(s["aumid"], "pause"), daemon=True).start()
+            _run(s["aumid"], "pause")
 
     # --------------------------------------------------------------- «Итоги»
     def _count(self):

@@ -64,12 +64,37 @@ def game_running(max_age=1.0):
     return bool(game_mode(max_age))
 
 
+_fg = [None]                # активное окно при последней полной проверке
+STEADY = 2.0                # то же активное окно — полная проверка не чаще раза в 2 с
+
+
+def _foreground():
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        return ctypes.windll.user32.GetForegroundWindow()
+    except Exception:
+        return None
+
+
 def game_mode(max_age=1.0):
-    """None / "exclusive" / "window" (см. _query). Ответ запоминается на секунду."""
+    """None / "exclusive" / "window" (см. _query).
+
+    Полная проверка спрашивает Windows о «режиме уведомлений», а этим занимается оболочка.
+    Раньше её дёргали 4–5 раз в секунду всё время работы. Теперь смену активного окна
+    (Alt+Tab, запуск игры) замечаем дешёвым вызовом сразу, а пока окно то же самое —
+    перепроверяем не чаще раза в STEADY секунд."""
     global _cache
     now = time.monotonic()
-    if now - _cache[0] > max_age:
-        _cache = (now, _query())
+    age = now - _cache[0]
+    if age <= max_age:
+        return _cache[1]
+    fg = _foreground()
+    if fg == _fg[0] and age <= max(max_age, STEADY):
+        return _cache[1]
+    _fg[0] = fg
+    _cache = (now, _query())
     return _cache[1]
 
 

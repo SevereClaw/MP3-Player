@@ -2,7 +2,8 @@
 """«Почему грузится Проводник?» — плеер по очереди выключает свои части и меряет, сколько
 процессора в это время ест explorer.exe (как «ЦП» в диспетчере задач).
 
-Этапы по 4 секунды: как есть → без окна плеера (ничего не рисуется) → без медиапанели Windows →
+Этапы по 4 секунды: как есть → без окна плеера (ничего не рисуется) → без опроса Spotify / Яндекса →
+без медиапанели Windows →
 без значка в трее → на паузе. Потом всё возвращается как было, а итог показывается списком."""
 import os
 import sys
@@ -79,6 +80,7 @@ class ShellLoadCheck(QObject):
         self.steps = [
             ("как есть", lambda: None),
             ("окно плеера спрятано (ничего не рисуется)", self._hide_windows),
+            ("пульт Spotify / Яндекс не опрашивает Windows", self._ext_off),
             ("медиапанель Windows выключена", self._smtc_off),
             ("значок в трее убран", self._tray_off),
             ("музыка на паузе", self._pause),
@@ -93,6 +95,13 @@ class ShellLoadCheck(QObject):
             if w is not None and w.isVisible():
                 w.hide()
                 self._undo.append(w.show)
+
+    def _ext_off(self):
+        ext = getattr(self.p, "ext", None)
+        for t in (getattr(ext, "timer", None), getattr(ext, "stat_timer", None)):
+            if t is not None and t.isActive():
+                t.stop()
+                self._undo.append(t.start)
 
     def _smtc_off(self):
         sm = self.p.sysmedia
