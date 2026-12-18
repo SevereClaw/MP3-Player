@@ -1453,6 +1453,10 @@ class Mp3Widget(QWidget):
             d = self.cfg.setdefault("wave_dislikes", {})
             d[self.loaded_path] = round(float(d.get(self.loaded_path, 0)) + 0.5, 1)
             self.wave_feedback(-1.0)                 # и до конца сессии — реже этого исполнителя и альбом
+        # перелистнул после пары секунд, не дослушав до «прослушивания» — волна будет давать этот трек реже
+        if (delta > 0 and user and not self.radio and self.loaded_path and not self._play_counted
+                and 2.0 <= self._listened < 30.0):
+            self.stats.skip(self.loaded_path)
         # «Назад» после 3 секунд — в начало трека
         if delta < 0 and user and self.player.position() > 3000 and not self.radio:
             self.player.setPosition(0)
@@ -2417,17 +2421,23 @@ class Mp3Widget(QWidget):
     def wave_active(self):
         return self.cfg.get("smart") == "wave" and not self.radio
 
-    def wave_batch(self, n, history, recent_artists=None, slot=0, prev_path=None):
+    def wave_batch(self, n, history, recent_artists=None, slot=0, prev_path=None, only=None):
         with self.library.lock:
             items = {p: it for p, it in self.library.items.items()}
+        if only is not None:                              # выбрать только среди этих треков
+            items = {p: items.get(p, {}) for p in only}
         items = {p: it for p, it in items.items() if os.path.isfile(p)} if len(items) < 3000 else items
         flow = self.cfg.get("wave_flow", True)
+        tune = wavemod.tune_of(self.cfg.get("wave_tune"))
+        mood = dict(self.__dict__.get("_wave_mood") or {}, tune=tune)
         why = {}
         out = wavemod.pick(items, self.stats.data.get("tracks") or {}, set(self.favorites()),
                            self.cfg.get("wave_dislikes") or {}, history, self.cfg.get("wave_mode", "mix"),
                            n=n, today_iso=datetime.date.today().isoformat(),
-                           mood=self.__dict__.get("_wave_mood"), recent_artists=recent_artists, slot=slot,
-                           feats=self.audiofeat.get if flow else None, prev_path=prev_path if flow else None,
+                           mood=mood, recent_artists=recent_artists, slot=slot,
+                           # занятие и настроение — по характеру звука: он нужен, даже если плавность выключена
+                           feats=self.audiofeat.get if (flow or wavemod.tune_active(tune)) else None,
+                           prev_path=prev_path if flow else None,
                            hour=datetime.datetime.now().hour, tod_since=self.stats.data.get("hp_since") or "",
                            reasons=why)
         store = self.__dict__.setdefault("_wave_why", {})
@@ -2442,6 +2452,56 @@ class Mp3Widget(QWidget):
         if not self.wave_active() or not self.loaded_path:
             return ""
         return (self.__dict__.get("_wave_why") or {}).get(pkey(self.loaded_path), "")
+
+    def set_wave_tune(self, key, value):
+        """Настройка волны (занятие / настроение / язык): играющая волна сразу пересобирает очередь."""
+        tune = wavemod.tune_of(self.cfg.get("wave_tune"))
+        if tune.get(key) == value:
+            return
+        tune[key] = value
+        self.cfg["wave_tune"] = tune
+        self.save_later()
+        if wavemod.tune_active(tune):
+            self.analyze_sound()                          # без разбора звука занятие и настроение почти не работают
+        if self.wave_active():
+            self.wave_requeue()
+            text = wavemod.tune_text(tune)
+            self.flash("🌊 " + (text if text else "ВОЛНА БЕЗ НАСТРОЙКИ"), 2.0)
+
+    def start_wave_from(self, paths, label=""):
+        """Волна от исполнителя, альбома или плейлиста: начинается с одного из этих треков, дальше — они же
+        и похожее на них (те же исполнители, звучание)."""
+        paths = [npath(p) for p in paths if p and os.path.isfile(p)]
+        if not paths or not len(self.library):
+            self.flash("НЕЧЕГО ПОСТАВИТЬ", 2.5)
+            return
+        self.stats.save()
+        mood, seeds, albums = {}, set(), set()
+        for p in paths:
+            _t, artist, album = libmod.track_view(p, self.library.items.get(p, {}))[:3]
+            ak = libmod.norm(artist)
+            if ak and ak != libmod.norm(libmod.UNKNOWN_ARTIST):
+                seeds.add(ak)
+            if album:
+                albums.add(libmod.norm(album))
+        for p in paths[:60]:
+            _t, artist, album = libmod.track_view(p, self.library.items.get(p, {}))[:3]
+            wavemod.mood_note(mood, artist, album, 2.0 / max(1.0, len(paths) ** 0.5))
+        mood["seeds"] = sorted(seeds)
+        if 1 <= len(albums) <= 2 and len(seeds) <= 2:     # это альбом — его треки особенно часто
+            mood["seed_al"] = sorted(albums)
+        self._wave_mood = mood
+        self._wave_why = {}
+        first = self.wave_batch(1, [], only=paths) or [random.choice(paths)]   # первый — свой, под настрой
+        start = npath(first[0])
+        self._wave_why[pkey(start)] = "с этого началась волна"
+        batch = [start] + [npath(p) for p in self.wave_batch(20, [start], recent_artists=[], prev_path=start)]
+        if self.shuffle:
+            self.toggle_shuffle()
+        self.play_list(batch, start, smart_kind="wave")
+        self._wave_mood = mood                             # play_list мог сбросить настроение
+        self.analyze_sound(first=batch)
+        self.flash("🌊 ВОЛНА" + (" ОТ: " + label.upper() if label else ""), 2.5)
 
     def start_wave_from_track(self):
         """Волна от того, что играет сейчас: трек не прерывается, а дальше идёт тот же исполнитель,
@@ -2483,13 +2543,17 @@ class Mp3Widget(QWidget):
         self.save_later()
         self.flash("🌊 ВОЛНА ОТ ЭТОГО ТРЕКА", 2.5)
 
+    def sound_wanted(self):
+        """Характер звука нужен: для плавности волны или для её настройки (занятие, настроение)."""
+        return bool(self.cfg.get("wave_flow", True) or wavemod.tune_active(self.cfg.get("wave_tune")))
+
     def analyze_sound(self, first=()):
         """В фоне, не торопясь, разобрать «характер звука» треков (один раз на файл)."""
-        if not self.cfg.get("wave_flow", True):
+        if not self.sound_wanted():
             return
         with self.library.lock:
             items = {p: {"s": it.get("s", 0), "m": it.get("m", 0)} for p, it in self.library.items.items()}
-        self.audiofeat.analyze_all(items, enabled=lambda: self.cfg.get("wave_flow", True), first=first,
+        self.audiofeat.analyze_all(items, enabled=self.sound_wanted, first=first,
                                    hold=fullscreen.game_running)
 
     def toggle_wave_flow(self):

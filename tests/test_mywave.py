@@ -234,5 +234,71 @@ check("длительность ещё не известна — трек не �
 check("короткое — только меньше 20 с", mw.too_short({"d": 2.0}) and mw.too_short({"d": 19.9})
       and not mw.too_short({"d": 20.0}) and not mw.too_short({}) and not mw.too_short(None))
 
+# ---------- настройка: занятие, настроение, язык
+check("настройка: неизвестное — «любое»", mw.tune_of({"act": "zzz", "mood": "up"}) == {"act": "any", "mood": "up", "lang": "any"})
+check("подпись настройки", mw.tune_text({"act": "sport", "mood": "up", "lang": "ru"}) == "ТРЕНИРУЮСЬ · БОДРОЕ · РУССКИЙ"
+      and mw.tune_text({}) == "" and not mw.tune_active(None) and mw.tune_active({"lang": "none"}))
+loud = {"e": 0.85, "p": 0.8, "b": 0.6, "t": 140.0}
+quiet = {"e": 0.15, "p": 0.1, "b": 0.3, "t": 0.0}
+check("спорт: громкое подходит, тихое — нет", mw.sound_fit("sport", loud) > 0.9 and mw.sound_fit("sport", quiet) < 0.1,
+      (mw.sound_fit("sport", loud), mw.sound_fit("sport", quiet)))
+check("сон: наоборот", mw.sound_fit("sleep", quiet) > 0.9 and mw.sound_fit("sleep", loud) < 0.1)
+check("темп вдвое (70 вместо 140) — то же самое", mw.sound_fit("sport", dict(loud, t=70.0)) > 0.9)
+check("звук не разобран — по названию", mw.sound_fit("sleep", None, "Rain Piano") > mw.sound_fit("sleep", None, "Song")
+      > mw.sound_fit("sleep", None, "Phonk Remix"))
+check("язык", mw.lang_of("Кукушка", "Кино") == "ru" and mw.lang_of("Numb", "Linkin Park") == "foreign"
+      and mw.lang_of("Theme (Instrumental)", "X") == "none" and mw.lang_of("Song", "Ария") == "ru")
+
+tu = dict(items)
+feat = {}
+for i, p in enumerate(list(items)):
+    feat[p] = loud if i % 2 else quiet
+o = mw.pick(tu, stats, set(), {}, [], "mix", n=30, rng=random.Random(3), today_iso=TODAY,
+            mood={"tune": {"act": "sport"}}, feats=feat.get)
+check("«тренируюсь» — почти всё громкое", sum(feat[p] is loud for p in o) >= 27, sum(feat[p] is loud for p in o))
+o = mw.pick(tu, stats, set(), {}, [], "mix", n=30, rng=random.Random(3), today_iso=TODAY,
+            mood={"tune": {"mood": "calm"}}, feats=feat.get)
+check("«спокойное» — почти всё тихое", sum(feat[p] is quiet for p in o) >= 27, sum(feat[p] is quiet for p in o))
+ru = dict(items)
+rus = [os.path.normpath(f"/m/ru/{k}.mp3") for k in range(8)]
+for k, p in enumerate(rus):
+    ru[p] = {"t": f"Песня {k}", "a": "Группа", "al": "", "d": 200.0}
+o = mw.pick(ru, stats, set(), {}, [], "mix", n=8, rng=random.Random(4), today_iso=TODAY, mood={"tune": {"lang": "ru"}})
+check("язык «русский» — только русское", sorted(o) == sorted(rus), o)
+o = mw.pick(items, stats, set(), {}, [], "mix", n=5, rng=random.Random(4), today_iso=TODAY, mood={"tune": {"lang": "ru"}})
+check("русского нет совсем — волна не молчит", len(o) == 5)
+
+# ---------- репит, находки, перелистывания
+base = {"plays": 5, "sec": 600.0, "last": "2026-11-10"}
+aff = {}
+w0 = mw.weight("x", {}, "mix", {"x": base}, aff, set(), {}, TODAY)
+wr = mw.weight("x", {}, "mix", {"x": dict(base, r=8)}, aff, set(), {}, TODAY)
+wf = mw.weight("x", {}, "mix", {"x": dict(base, wf=1)}, aff, set(), {}, TODAY)
+wf1 = mw.weight("x", {}, "mix", {"x": {"plays": 1, "sec": 40.0, "last": "2026-11-10", "wf": 1}}, aff, set(), {}, TODAY)
+ws = mw.weight("x", {}, "mix", {"x": dict(base, sk=3)}, aff, set(), {}, TODAY)
+check("на репите — чаще", wr > w0 * 1.5, (w0, wr))
+check("находка волны, которую дослушиваешь — чаще", wf > w0 * 1.4)
+check("находка, которую раз послушал и бросил — не считается",
+      not mw.found({"plays": 1, "sec": 40.0, "wf": 1}) and mw.found({"plays": 2, "sec": 40.0, "wf": 1}))
+check("часто перелистываешь — реже", ws < w0 * 0.4, (w0, ws))
+why = {}
+rp = next(iter(items))
+rst = dict(stats)
+rst[rp] = dict(stats.get(rp) or {}, plays=9, sec=2000.0, r=5, last="2026-11-12")
+mw.pick({rp: items[rp]}, rst, set(), {}, [], "fav", n=1, rng=random.Random(1), today_iso=TODAY, reasons=why)
+check("подпись «крутил на репите»", why.get(rp) == "крутил на репите", why)
+
+# ---------- волна от исполнителя / альбома / плейлиста
+al_paths = [p for p in items if items[p]["al"] == "Artist3 A"]
+o = mw.pick(items, stats, set(), {}, [], "mix", n=12, rng=random.Random(2), today_iso=TODAY,
+            mood={"seeds": ["artist3"], "seed_al": ["artist3 a"]}, reasons=(why := {}))
+check("волна от альбома: его исполнитель через каждые 2–3 трека, треки альбома тоже",
+      sum(p in al_paths for p in o) >= 2 and sum(artist(p) == "Artist3" for p in o) >= 4, [artist(p) for p in o])
+check("…подпись «с того же альбома»", any(why[p] == "с того же альбома" for p in o if p in al_paths))
+seeds = ["artist1", "artist5", "artist9"]
+o = mw.pick(items, stats, set(), {}, [], "mix", n=20, rng=random.Random(2), today_iso=TODAY, mood={"seeds": seeds})
+hit = sum(library.norm(artist(p)) in seeds for p in o)
+check("волна от плейлиста: его исполнители часто, но не только они", 8 <= hit < 20, hit)
+
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")
 sys.exit(1 if fails else 0)
