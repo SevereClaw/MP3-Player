@@ -153,6 +153,19 @@ class Stats:
                     x["wp"] = x.get("wp", 0) + 1
                     if first:                               # волна нашла трек, который ни разу не играл
                         x["wn"] = 1
+                if first:
+                    t["wf"] = 1                             # «твоя находка из волны» — для самой волны
+            if t.get("sk"):                                 # дослушал — прошлые перелистывания понемногу прощаются
+                t["sk"] = max(0.0, round(float(t["sk"]) - 1.0, 1)) or None
+                if t["sk"] is None:
+                    t.pop("sk")
+            self.dirty = True
+
+    def skip(self, track):
+        """Перелистнул трек в первые секунды (где угодно, не только в волне) — волна будет давать его реже."""
+        if track:
+            t = self.data["tracks"].setdefault(track, {"sec": 0.0, "plays": 0})
+            t["sk"] = min(6.0, round(float(t.get("sk") or 0) + 1.0, 1))
             self.dirty = True
 
     def save(self):

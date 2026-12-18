@@ -596,6 +596,9 @@ class HomePage(QWidget):
             strip = Strip(win)
             strip.home = self
             strip.clicked.connect(lambda ix, k=key, s=strip: self.clicked(k, s, ix))
+            if kind in ("album", "playlist"):
+                strip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                strip.customContextMenuRequested.connect(lambda pt, k=kind, s=strip: self.tile_menu(k, s, pt))
             self.lay.addSpacing(10)
             self.lay.addWidget(lb)
             self.lay.addWidget(strip)
@@ -632,6 +635,18 @@ class HomePage(QWidget):
         else:
             paths = [x["path"] for x in strip.model_.rows]
             self.win.play_paths(paths, r["path"])
+
+    def tile_menu(self, kind, strip, pt):
+        ix = strip.indexAt(pt)
+        if not ix.isValid():
+            return
+        r = ix.data(Qt.ItemDataRole.UserRole) or {}
+        if kind == "album":
+            rec = r.get("album")
+        else:
+            pl = self.win.playlists.get(r.get("pid"))
+            rec = {"tracks": pl["tracks"], "title": pl["name"]} if pl else None
+        self.win.tile_menu(strip, pt, kind, rec)
 
     def _track_rows(self, paths):
         rows = []

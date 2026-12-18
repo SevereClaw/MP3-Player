@@ -77,6 +77,7 @@ jobs:
           python tests/ui_search.py
           python tests/ui_library.py
           python tests/ui_recap.py
+          python tests/ui_wave.py
 
       - name: Covers and artist photos from the internet (live)
         continue-on-error: true

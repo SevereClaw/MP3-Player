@@ -939,6 +939,7 @@ class SortHeader(QWidget):
 class Header(QWidget):
     play = Signal()
     shuffle = Signal()
+    wave = Signal()
 
     def __init__(self, win):
         super().__init__()
@@ -947,6 +948,7 @@ class Header(QWidget):
         self.kind, self.title, self.sub, self.meta, self.cover_path = "", "", "", "", None
         self.btn_play = QRectF()
         self.btn_shuf = QRectF()
+        self.btn_wave = QRectF()
         self.setMouseTracking(True)
         self.hover = None
 
@@ -994,7 +996,9 @@ class Header(QWidget):
         # кнопки
         self.btn_play = QRectF(x, 188, 170, 40)
         self.btn_shuf = QRectF(x + 182, 188, 170, 40)
-        for rect, text, key in ((self.btn_play, "▶  СЛУШАТЬ", "play"), (self.btn_shuf, "🔀  ВПЕРЕМЕШКУ", "shuf")):
+        self.btn_wave = QRectF(x + 364, 188, 150, 40)
+        for rect, text, key in ((self.btn_play, "▶  СЛУШАТЬ", "play"), (self.btn_shuf, "🔀  ВПЕРЕМЕШКУ", "shuf"),
+                                (self.btn_wave, "🌊  ВОЛНА", "wave")):
             on = self.hover == key
             g = QLinearGradient(rect.topLeft(), rect.topRight())
             g.setColorAt(0, WHITE if (key == "play" or on) else QColor(255, 255, 255, 0))
@@ -1009,7 +1013,8 @@ class Header(QWidget):
 
     def mouseMoveEvent(self, e):
         pos = e.position()
-        h = "play" if self.btn_play.contains(pos) else "shuf" if self.btn_shuf.contains(pos) else None
+        h = ("play" if self.btn_play.contains(pos) else "shuf" if self.btn_shuf.contains(pos)
+             else "wave" if self.btn_wave.contains(pos) else None)
         if h != self.hover:
             self.hover = h
             self.setCursor(Qt.CursorShape.PointingHandCursor if h else Qt.CursorShape.ArrowCursor)
@@ -1025,6 +1030,8 @@ class Header(QWidget):
             self.play.emit()
         elif self.btn_shuf.contains(pos):
             self.shuffle.emit()
+        elif self.btn_wave.contains(pos):
+            self.wave.emit()
 
 
 class DetailPage(QWidget):
@@ -1059,6 +1066,7 @@ class DetailPage(QWidget):
         self.paths = []
         self.header.play.connect(lambda: win.play_paths(self.paths, None))
         self.header.shuffle.connect(lambda: win.play_paths(self.paths, None, shuffle=True))
+        self.header.wave.connect(lambda: win.wave_from(self.paths, self.header.title))
         self.tracks.doubleClicked.connect(lambda ix: win.play_paths(self.paths, self.paths[ix.row()]))
         self.tracks.customContextMenuRequested.connect(
             lambda pt: win.track_menu(self.tracks, pt, self.paths, playlist=self.pid))
@@ -1164,6 +1172,12 @@ class WavePanel(QWidget):
             chips.addWidget(c)
             self.chips[key] = c
         chips.addStretch(1)
+        self.tune_lbl = QLabel("")                # «⚙ ТРЕНИРУЮСЬ · РУССКИЙ» — клик открывает настройку
+        self.tune_lbl.setFont(pfont(13))
+        self.tune_lbl.setStyleSheet("color:#2ad8ff;background:transparent;")
+        self.tune_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tune_lbl.mousePressEvent = lambda _e: self.open_tune()
+        chips.addWidget(self.tune_lbl)
         lay.addLayout(chips)
         row = top
         self.go_btn = P3Action("▶  ЗАПУСТИТЬ")
@@ -1174,9 +1188,35 @@ class WavePanel(QWidget):
         self.fav_btn = P3Action("♡  НРАВИТСЯ")
         self.fav_btn.setFixedWidth(150)
         self.fav_btn.clicked.connect(lambda: self.o.toggle_favorite())
-        for b in (self.dis_btn, self.fav_btn, self.go_btn):
+        self.tune_btn = P3Action("⚙  НАСТРОИТЬ")
+        self.tune_btn.clicked.connect(self.open_tune)
+        for b in (self.tune_btn, self.dis_btn, self.fav_btn, self.go_btn):
             row.addWidget(b)
+        # живая волна: громкость и удары басов из спектра
+        self.lvl = 0.0
+        self.kick = 0.0
+        self.hi = 0.0
+        self._bass_avg = 0.0
+        self._bass_prev = 0.0
+        self._kick_t = 0.0
         self.sync()
+
+    def open_tune(self):
+        """Окно настройки: занятие, настроение, язык — как в Яндекс Музыке."""
+        if not hasattr(self.o, "set_wave_tune"):
+            return
+        sfx("select")
+        pop = WaveTune(self.o, self.sync)
+        pop.adjustSize()
+        g = self.tune_btn.mapToGlobal(QPointF(0, self.tune_btn.height() + 6).toPoint())
+        scr = self.screen().availableGeometry() if self.screen() else None
+        x, y = g.x(), g.y()
+        if scr is not None:
+            x = max(scr.left() + 8, min(x, scr.right() - pop.width() - 8))
+            if y + pop.height() > scr.bottom() - 8:          # снизу места нет — над кнопкой
+                y = self.tune_btn.mapToGlobal(QPointF(0, 0).toPoint()).y() - pop.height() - 6
+        pop.move(x, y)
+        pop.show()
 
     def active(self):
         try:
@@ -1213,6 +1253,41 @@ class WavePanel(QWidget):
         except Exception:
             liked = False
         self.fav_btn.setText("♥  В ИЗБРАННОМ" if liked else "♡  НРАВИТСЯ")
+        import mywave
+        tuned = mywave.tune_active(self.o.cfg.get("wave_tune"))
+        self.tune_btn.setText("⚙  НАСТРОЕНО" if tuned else "⚙  НАСТРОИТЬ")
+        self.tune_lbl.setText(("⚙ " + mywave.tune_text(self.o.cfg.get("wave_tune"))) if tuned else "")
+        self.tune_btn.setToolTip(mywave.tune_text(self.o.cfg.get("wave_tune")) or "Занятие, настроение, язык")
+
+    def _listen(self, dt, playing):
+        """Звук сейчас: общий уровень, верха и удары басов (0..1). Нет спектра — мягкий ровный пульс."""
+        sp = getattr(self.o, "spectrum", None)
+        bands = []
+        if playing and sp is not None:
+            try:
+                bands = list(sp.bands) if sp.recent() else []
+            except Exception:
+                bands = []
+        now = time.monotonic()
+        k_up = 1 - math.exp(-dt * 12)
+        if bands:
+            lvl = min(1.0, sum(bands) / len(bands) * 1.6)
+            hi = min(1.0, sum(bands[len(bands) * 2 // 3:]) / max(1, len(bands) - len(bands) * 2 // 3) * 2.0)
+            bass = max(bands[:3])
+            self._bass_avg += (bass - self._bass_avg) * (1 - math.exp(-dt * 2.2))
+            rise = bass - self._bass_prev
+            self._bass_prev = bass
+            if bass > self._bass_avg * 1.18 + 0.05 and rise > 0.03 and now - self._kick_t > 0.2:
+                self.kick = max(self.kick, min(1.0, 0.5 + (bass - self._bass_avg) * 2.2))
+                self._kick_t = now
+        else:
+            lvl = 0.35 if playing else 0.0
+            hi = 0.2 if playing else 0.0
+            if playing and now - self._kick_t > 0.62:
+                self.kick, self._kick_t = 0.35, now
+        self.lvl += (lvl - self.lvl) * k_up
+        self.hi += (hi - self.hi) * k_up
+        self.kick *= math.exp(-dt * 5.5)
 
     def animate(self):
         """Следующий кадр волн: перерисовать только полосу с волнами, а не всю панель с кнопками."""
@@ -1228,9 +1303,10 @@ class WavePanel(QWidget):
             playing = bool(self.o.is_playing())
         except Exception:
             pass
-        target = 1.0 if (on and playing) else (0.45 if on else 0.22)
+        self._listen(dt, playing)
+        target = (0.55 + 0.75 * self.lvl) if (on and playing) else (0.45 if on else 0.22)
         self.amp += (target - self.amp) * (1 - math.exp(-dt * 3))
-        self.t += dt * (0.6 + 1.4 * self.amp)
+        self.t += dt * (0.6 + 1.4 * self.amp + 2.2 * self.kick)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect())
@@ -1239,11 +1315,12 @@ class WavePanel(QWidget):
         for i, (col, a, k, sp, wdt) in enumerate(((CYAN, 16, 0.016, 1.0, 3.0), (WHITE, 11, 0.022, -1.3, 2.0),
                                                    (CYAN_D, 20, 0.011, 0.7, 2.0))):
             pts = []
-            amp = a * self.amp
+            amp = a * (self.amp + 0.55 * self.kick * (1.0 if i != 1 else 0.6))   # удар басов — волна вздрагивает
+            ripple = 0.35 + (0.9 * self.hi if i == 1 else 0.3 * self.hi)          # верха — мелкая рябь
             for x in range(0, int(r.width()) + 10, 10):
                 env = math.sin(math.pi * x / max(1.0, r.width()))         # к краям волна затихает
                 pts.append(QPointF(x, mid + math.sin(x * k + self.t * 2.4 * sp + i) * amp * env
-                                   + math.sin(x * k * 2.3 - self.t * 1.7 * sp) * amp * 0.35 * env))
+                                   + math.sin(x * k * 2.3 - self.t * 1.7 * sp) * amp * ripple * env))
             c = QColor(col)
             c.setAlpha(230 if i == 0 else 140)
             # толстая сглаженная линия рисуется раз в двадцать дольше тонкой — кладём несколько тонких рядом
@@ -1262,13 +1339,91 @@ class WavePanel(QWidget):
         p.drawText(QPointF(14, 34), "МОЯ ВОЛНА")
         p.setFont(pfont(13))
         p.setPen(CYAN)
+        import mywave
         if on:
-            import mywave
-            p.drawText(QPointF(214, 32), "ИГРАЕТ · " + mywave.MODES.get(self.o.cfg.get("wave_mode", "mix"), ""))
+            text = "ИГРАЕТ · " + mywave.MODES.get(self.o.cfg.get("wave_mode", "mix"), "")
         else:
             p.setPen(DIM)
-            p.drawText(QPointF(214, 32), "бесконечный поток твоей музыки")
+            text = "бесконечный поток твоей музыки"
+        avail = max(40, int(r.width()) - 214 - 8 - sum(b.width() + 6 for b in (self.tune_btn, self.dis_btn,
+                                                                                 self.fav_btn, self.go_btn)
+                                                          if b.isVisible()))
+        p.drawText(QPointF(214, 32), QFontMetrics(p.font()).elidedText(text, Qt.TextElideMode.ElideRight, avail))
         p.end()
+
+
+class WaveTune(QFrame):
+    """Всплывающая настройка волны: занятие, настроение, язык. Выбор сразу пересобирает очередь."""
+
+    def __init__(self, owner, on_change=None):
+        super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.o = owner
+        self.on_change = on_change
+        self.setObjectName("wavetune")
+        self.setStyleSheet("#wavetune{background:#06122e;border:2px solid #2ad8ff;}"
+                           "QLabel{color:#2ad8ff;background:transparent;}"
+                           "QLabel#h{color:white;} QLabel#hint{color:#7f93b8;}")
+        import mywave
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 14)
+        lay.setSpacing(6)
+        h = QLabel("НАСТРОИТЬ ВОЛНУ")
+        h.setObjectName("h")
+        h.setFont(pfont(20))
+        lay.addWidget(h)
+        self.chips = {}
+        for key, title, names in mywave.TUNE_KEYS:
+            lb = QLabel(title)
+            lb.setFont(pfont(13))
+            lay.addSpacing(4)
+            lay.addWidget(lb)
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            for val, name in names.items():
+                c = P3Chip(name)
+                c.clicked.connect(lambda _=False, k=key, v=val: self.choose(k, v))
+                row.addWidget(c)
+                self.chips[(key, val)] = c
+            row.addStretch(1)
+            lay.addLayout(row)
+        hint = QLabel("Занятие и настроение подбираются по звуку треков (энергия, ритм, темп) —\n"
+                      "плеер разбирает его в фоне. Язык — по названиям: кириллица, «instrumental».")
+        hint.setObjectName("hint")
+        hint.setFont(pfont(11, bold=False))
+        lay.addSpacing(6)
+        lay.addWidget(hint)
+        bottom = QHBoxLayout()
+        reset = P3Action("СБРОСИТЬ")
+        reset.clicked.connect(self.reset)
+        done = P3Action("ГОТОВО")
+        done.clicked.connect(self.close)
+        bottom.addStretch(1)
+        bottom.addWidget(reset)
+        bottom.addWidget(done)
+        lay.addSpacing(4)
+        lay.addLayout(bottom)
+        self.sync()
+
+    def sync(self):
+        import mywave
+        t = mywave.tune_of(self.o.cfg.get("wave_tune"))
+        for (k, v), c in self.chips.items():
+            c.setChecked(t[k] == v)
+
+    def choose(self, key, val):
+        sfx("select")
+        self.o.set_wave_tune(key, val)
+        self.sync()
+        if self.on_change:
+            self.on_change()
+
+    def reset(self):
+        for key in ("act", "mood", "lang"):
+            self.o.set_wave_tune(key, "any")
+        self.sync()
+        if self.on_change:
+            self.on_change()
 
 
 class NowPlaying(QWidget):
@@ -3320,6 +3475,9 @@ class LibraryWindow(QWidget):
         self.albums_view.clicked.connect(lambda ix: self.open_album(ix.data(Qt.ItemDataRole.UserRole)))
         self.artists_view = TileView(self, round_art=True)
         self.artists_view.clicked.connect(lambda ix: self.open_artist(ix.data(Qt.ItemDataRole.UserRole)))
+        for v, kind in ((self.albums_view, "album"), (self.artists_view, "artist")):
+            v.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            v.customContextMenuRequested.connect(lambda pt, v=v, k=kind: self.tile_menu(v, pt, k))
         self.tracks_view = TrackView(self)
         self.tracks_view.setItemDelegate(TrackDelegate(self, show_album=True, stats=True))
         self.tracks_paths = []
@@ -4053,6 +4211,37 @@ class LibraryWindow(QWidget):
         self.owner.play_list(list(paths), start, shuffle=shuffle)
         QTimer.singleShot(150, lambda: [v.viewport().update() for v in (self.tracks_view, self.detail.tracks)])
 
+    def tile_menu(self, view, pt, kind, rec=None):
+        """ПКМ по плитке альбома, исполнителя или плейлиста: играть, вперемешку, волна от него."""
+        if rec is None:
+            ix = view.indexAt(pt)
+            if not ix.isValid():
+                return
+            rec = ix.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(rec, dict):
+            return
+        paths = list(rec.get("tracks") or [])
+        name = rec.get("title") or rec.get("name") or ""
+        if not paths:
+            return
+        m = QMenu(self)
+        m.addAction("▶  Играть", lambda: self.play_paths(paths, None))
+        m.addAction("🔀  Вперемешку", lambda: self.play_paths(paths, None, shuffle=True))
+        m.addAction("☰  Добавить в очередь", lambda: (self.owner.queue_insert(paths, None),
+                                                       self.toast(f"＋ {len(paths)} В ОЧЕРЕДЬ")))
+        word = {"album": "альбома", "artist": "исполнителя", "playlist": "плейлиста"}.get(kind, "")
+        m.addAction(f"🌊  Волна от {word}".rstrip(), lambda: self.wave_from(paths, name))
+        m.exec(view.viewport().mapToGlobal(pt))
+
+    def wave_from(self, paths, label=""):
+        """«Моя волна» от исполнителя, альбома, плейлиста или выбранных треков."""
+        fn = getattr(self.owner, "start_wave_from", None)
+        if not paths or not callable(fn):
+            return
+        fn(list(paths), label)
+        self.toast("🌊 ВОЛНА" + (f" ОТ «{label}»" if label else ""))
+        QTimer.singleShot(150, lambda: [v.viewport().update() for v in (self.tracks_view, self.detail.tracks)])
+
     def track_menu(self, view, pt, paths, playlist=None):
         ix = view.indexAt(pt)
         if not ix.isValid():
@@ -4069,6 +4258,9 @@ class LibraryWindow(QWidget):
         m.addAction("☰  Добавить в очередь", lambda: (self.owner.queue_insert(group, None),
                                                        self.toast(f"＋ {len(group)} В ОЧЕРЕДЬ")))
         m.addAction("➕  В плейлист…", lambda: self.add_to_playlist(group))
+        t0, a0 = libmod.track_view(path, self.items.get(path, {}))[:2]
+        m.addAction("🌊  Волна от " + (f"выбранных ({len(group)})" if len(group) > 1 else "этого трека"),
+                    lambda: self.wave_from(group, "" if len(group) > 1 else t0))
         if playlist:
             m.addAction("✖  Убрать из плейлиста", lambda: (self.playlists.remove(playlist, group),
                                                            self.playlists_changed()))
@@ -4084,6 +4276,9 @@ class LibraryWindow(QWidget):
         ar = next((a for a in self.artists if a["name"] == ar_name), None)
         if ar:
             m.addAction(f"🎤  {ar['name']}", lambda: self.open_artist(ar))
+            m.addAction(f"🌊  Волна от исполнителя «{ar['name']}»", lambda: self.wave_from(ar["tracks"], ar["name"]))
+        if al:
+            m.addAction(f"🌊  Волна от альбома «{al['title']}»", lambda: self.wave_from(al["tracks"], al["title"]))
         autos = [p for p in group if self.lib.auto_artist(p)]
         if autos:                                           # исполнитель подставлен из интернета
             m.addAction("✖  Не тот исполнитель — убрать" + (f" ({len(autos)})" if len(autos) > 1 else ""),
