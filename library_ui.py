@@ -4009,6 +4009,18 @@ class LibraryWindow(QWidget):
         if show:
             self.queue.refresh(True)
 
+    def show_recap(self, kind="year", anchor=None):
+        """Итоги года / месяца / недели слайдами поверх медиатеки."""
+        from recap_ui import RecapShow
+        old = getattr(self, "_recap", None)
+        if old is not None:
+            try:
+                old.close_show()
+            except RuntimeError:
+                pass
+        self._recap = RecapShow(self, kind, anchor)
+        self._recap.start()
+
     def toast(self, text):
         self._toast.setText(text)
         self._toast.adjustSize()
