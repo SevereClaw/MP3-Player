@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrol
                                QMessageBox)
 
 import library as libmod
+import stats as statsmod
 from library_ui import (P3Chip, P3Action, pfont, skew_poly, fmt_ms, fmt_total, placeholder, cover_pixmap, sfx,
                         NAVY, NAVY2, DEEP, CYAN, CYAN_D, ICE, WHITE, DIM)
 
@@ -354,12 +355,18 @@ class StatsPage(QWidget):
         self.tracks.clicked.connect(self._row_clicked)
         lay.addWidget(self.tracks)
         row = QHBoxLayout()
-        b = P3Action("📊 ИТОГИ НЕДЕЛИ В DISCORD…")
-        b.setFixedWidth(280)
+        b = P3Action("📊 ИТОГИ В DISCORD И УВЕДОМЛЕНИЯХ…")
+        b.setFixedWidth(330)
         b.clicked.connect(lambda: getattr(self.o, "open_weekly", lambda: None)())
         row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
+        # «показать итоги» — слайдами, за то, что сейчас открыто (год / месяц / неделя)
+        self.show_btn = P3Action("▶ ПОКАЗАТЬ ИТОГИ ГОДА")
+        self.show_btn.setFixedWidth(300)
+        self.show_btn.clicked.connect(self._show_recap)
+        head.insertWidget(1, self.show_btn)
+        head.insertSpacing(2, 12)
         lay.addStretch(1)
         self.level, self.anchor = None, None
         self._items = []
@@ -536,7 +543,6 @@ class StatsPage(QWidget):
         st = getattr(self.o, "stats", None)
         data = st.data if st is not None else {}
         tracks = data.get("tracks") or {}
-        daily = data.get("daily") or {}
         items, sel, title = self._build_items()
         self._items = items
         self.chart.set_items(items, sel)
@@ -547,15 +553,11 @@ class StatsPage(QWidget):
         if self.level == "all":
             per = {p: [float(t.get("sec") or 0), int(t.get("plays") or 0)] for p, t in tracks.items()}
         else:
-            d = d0
-            while d <= d1:
-                for path, x in (daily.get(d.isoformat()) or {}).items():
-                    v = per.setdefault(path, [0.0, 0])
-                    v[0] += float(x.get("s", 0.0))
-                    v[1] += int(x.get("p", 0))
-                d += _dt.timedelta(days=1)
+            # потреково «daily» хранится 10 недель; месяц и год — из помесячного архива
+            per = statsmod.period_tracks(data, d0, d1)
         per = {p: v for p, v in per.items() if v[0] >= 5}
-        total = self._sum(d0, d1)
+        total = max(self._sum(d0, d1), sum(v[0] for v in per.values()) if self.level != "day" else 0.0)
+        self._sync_show_btn()
         span = (d1 - d0).days + 1
         arts = {}
         for path, (sc, pl) in per.items():
@@ -629,6 +631,25 @@ class StatsPage(QWidget):
         full = next(f for k, _n, f in self.CATS if k == cat)
         self.tracks_title.setText("ЧТО СЛУШАЛ В ЭТОТ ДЕНЬ" if day and cat == "tracks" else full)
         self.tracks.set_rows(rows)
+
+    def _show_kind(self):
+        return {"year": "year", "month": "month", "week": "week"}.get(self.level)
+
+    def _sync_show_btn(self):
+        k = self._show_kind()
+        self.show_btn.setVisible(k is not None)
+        if k is None:
+            return
+        a = self.anchor
+        text = {"year": f"▶ ПОКАЗАТЬ ИТОГИ {a.year}", "month": f"▶ ИТОГИ: {MONTHS_FULL[a.month - 1]}",
+                "week": "▶ ПОКАЗАТЬ ИТОГИ НЕДЕЛИ"}[k]
+        self.show_btn.setText(text)
+        self.show_btn.setFixedWidth(QFontMetrics(pfont(13)).horizontalAdvance(text) + 40)
+
+    def _show_recap(self):
+        k = self._show_kind()
+        if k is not None:
+            self.win.show_recap(k, self.anchor)
 
     def _is_current(self):
         today = _dt.date.today()

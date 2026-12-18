@@ -4595,7 +4595,11 @@ class Mp3Widget(QWidget):
         self.act_fav = fv.addAction("♥  В избранное   (двойной клик по экрану)", self.toggle_favorite)
         self.act_fav_play = fv.addAction("Слушать избранное", self.play_favorites)
         it.addAction("Показать на экране   (Ctrl+Alt+I)", self.open_stats)
-        it.addAction("Итоги недели в Discord / уведомлением…", self.open_weekly)
+        self.act_recap_year = it.addAction("🎉  Итоги года — показать", lambda: self.open_recap("year"))
+        self.act_recap_month = it.addAction("Итоги месяца — показать", lambda: self.open_recap("month"))
+        it.addAction("Итоги недели — показать", lambda: self.open_recap("week"))
+        it.addSeparator()
+        it.addAction("Итоги в Discord / уведомлением…", self.open_weekly)
         it.addAction("Сбросить статистику…", self.reset_stats)
         ab = pb.addMenu("🅰🅱  Повтор A–B   (удерживай ⏯)")
         ab.addAction("Поставить A (сейчас)", self.ab_set_a)
@@ -4794,6 +4798,8 @@ class Mp3Widget(QWidget):
         self.menu = m
 
     def sync_menu(self):
+        self.act_recap_year.setText(f"🎉  Итоги {self.recap_anchor('year').year} года — показать")
+        self.act_recap_month.setText(f"Итоги: {weekly.MONTHS_FULL[self.recap_anchor('month').month - 1]} — показать")
         self.act_showhide.setText("🙈  Спрятать (останется в трее)" if self.player_visible()
                                   else "👁  Показать плеер")
         self.act_taskbar.setChecked(bool(self.cfg.get("taskbar", False)))
@@ -4846,6 +4852,7 @@ class Mp3Widget(QWidget):
         self.tray = QSystemTrayIcon(QIcon(resource("icon.ico")), self)
         self.menu.aboutToShow.connect(self.sync_menu)
         self.tray.activated.connect(self.on_tray)
+        self.tray.messageClicked.connect(self.on_tray_message)
         self.tray.setToolTip(APP_TITLE)
         self.tray.show()
 
@@ -5262,48 +5269,96 @@ class Mp3Widget(QWidget):
         LRC_INDEX.build(tuple(x for x in (self.cfg.get("lyrics_dirs") or []) if os.path.isdir(x)))
         self.reload_lyrics()
 
-    # ------------------------------------------------------------ итоги недели
+    # ------------------------------------------------------------ итоги недели, месяца и года
+    RECAP_KINDS = ("week", "month", "year")
+    RECAP_LAST = {"week": "last", "month": "last_month", "year": "last_year"}
+
+    @staticmethod
+    def recap_anchor(kind):
+        """За что показывать итоги «сейчас»: в первую неделю месяца — за прошлый месяц, в январе — за прошлый год."""
+        today = datetime.date.today()
+        if kind == "year":
+            return today.replace(year=today.year - 1, month=12, day=31) if today.month == 1 else today
+        if kind == "month":
+            return today.replace(day=1) - datetime.timedelta(days=1) if today.day <= 7 else today
+        return today
+
+    def open_recap(self, kind="year", anchor=None):
+        """Итоги слайдами — в медиатеке."""
+        anchor = anchor or self.recap_anchor(kind)
+        self.open_library(toggle=False)
+        QTimer.singleShot(250, lambda: self.library_win.show_recap(kind, anchor))
+
     def open_weekly(self):
         from weekly_ui import WeeklyDialog
         self.stats.save()
-        self._wk_dialog = WeeklyDialog(self.cfg, self.save_weekly, self.test_weekly)
+        self._wk_dialog = WeeklyDialog(self.cfg, self.save_weekly, self.test_weekly, self.open_recap,
+                                       self.recap_anchor)
         self._wk_dialog.show()
         self._wk_dialog.raise_()
         self._wk_dialog.activateWindow()
 
     def save_weekly(self, v):
         old = self.cfg.get("weekly") or {}
-        if not old:                       # только что включили — не слать сразу «прошлое» воскресенье
-            h, m = map(int, v["time"].split(":"))
-            v["last"] = weekly.last_due(datetime.datetime.now(), v["day"], h, m).isoformat()
-        else:
-            v["last"] = old.get("last", "")
+        now = datetime.datetime.now()
+        for kind in self.RECAP_KINDS:          # только что включили — не слать сразу «прошлое» воскресенье / 1-е
+            key = self.RECAP_LAST[kind]
+            v[key] = old.get(key) or weekly.due(kind, now, v)[0].isoformat()
         self.cfg["weekly"] = v
-        self.flash("ИТОГИ НЕДЕЛИ: " + ("DISCORD" if v["discord"] else "УВЕДОМЛЕНИЕ" if v["toast"] else "ВЫКЛ"), 2.0)
+        on = [n for k, n in (("week", "НЕДЕЛЯ"), ("month", "МЕСЯЦ"), ("year", "ГОД")) if v.get(k, True)]
+        where = "DISCORD" if v["discord"] else "УВЕДОМЛЕНИЕ" if v["toast"] else ""
+        self.flash("ИТОГИ: " + (where + " · " + ", ".join(on) if where and on else "ВЫКЛ"), 2.0)
         self.save_later()
 
-    def test_weekly(self, v, report):
-        self.send_weekly(v, datetime.date.today(), manual=report)
+    def test_weekly(self, v, kind, report):
+        """«Прислать сейчас» из окна итогов: за текущую неделю / месяц / год."""
+        self.send_recap(v, kind, self.recap_anchor(kind), manual=report)
+
+    def send_recap_now(self, kind, anchor, report):
+        """«В Discord» с последнего слайда показа."""
+        w = dict(self.cfg.get("weekly") or {})
+        if not w.get("token"):
+            report(False, "сначала настрой бота: 📊 Итоги → Итоги в Discord / уведомлением…")
+            return
+        w["discord"], w["toast"] = True, False
+        self.send_recap(w, kind, anchor, manual=report)
 
     def weekly_tick(self):
         w = self.cfg.get("weekly") or {}
+        self.recap_nudge()
         if not (w.get("discord") or w.get("toast")) or self.wk_busy:
             return
         if time.time() - self.wk_fail_at < 3600:          # не вышло — попробуем через час
             return
-        h, m = map(int, (w.get("time") or "20:00").split(":"))
-        due = weekly.last_due(datetime.datetime.now(), int(w.get("day", 6)), h, m)
-        if w.get("last") and datetime.datetime.fromisoformat(w["last"]) >= due:
+        now = datetime.datetime.now()
+        for kind in ("year", "month", "week"):           # год важнее: если всё в один вечер — сначала он
+            if not w.get(kind, True):
+                continue
+            key = self.RECAP_LAST[kind]
+            due, anchor = weekly.due(kind, now, w)
+            last = w.get(key)
+            if not last:                                   # обновился с прошлой сборки — без «долгов»
+                w[key] = due.isoformat()
+                self.save_later()
+                continue
+            if datetime.datetime.fromisoformat(last) >= due:
+                continue
+            if now - due > datetime.timedelta(days={"week": 6, "month": 20, "year": 45}[kind]):
+                w[key] = due.isoformat()                   # компьютер был выключен очень долго — уже не актуально
+                self.save_later()
+                continue
+            self.wk_due = (kind, due)
+            self.send_recap(w, kind, anchor, manual=None)
             return
-        self.wk_due = due
-        self.send_weekly(w, due.date(), manual=None)
 
-    def send_weekly(self, w, end, manual):
+    def send_recap(self, w, kind, anchor, manual):
         self.stats.save()
-        rep = weekly.week_report(self.stats.data, end)
+        rep = weekly.report(self.stats.data, kind, anchor)
         if w.get("toast") and hasattr(self, "tray"):
-            self.tray.showMessage("Итоги недели · " + weekly.period(rep), weekly.short_text(rep),
-                                  QSystemTrayIcon.MessageIcon.Information, 15000)
+            self.tray_message(weekly.title(rep), weekly.short_text(rep), lambda: self.open_recap(kind, anchor),
+                              timeout=15000)
+            if kind == "year":
+                self.cfg["recap_nudged"] = rep["start"].year
         if not w.get("discord"):
             self.wk_sig.done.emit(True, "показал уведомлением", manual)
             return
@@ -5339,19 +5394,52 @@ class Mp3Widget(QWidget):
 
     def on_weekly_done(self, ok, text, report):
         self.wk_busy = False
-        if report is not None:                             # «Прислать сейчас» из окна настройки
+        if report is not None:                             # «Прислать сейчас» из окна или из показа
             report(ok, text)
             return
         w = self.cfg.get("weekly") or {}
+        kind, due = getattr(self, "wk_due", ("week", datetime.datetime.now()))
         if ok:
-            w["last"] = getattr(self, "wk_due", datetime.datetime.now()).isoformat()
+            w[self.RECAP_LAST[kind]] = due.isoformat()
+            w["last_result"] = f"{datetime.datetime.now():%d.%m %H:%M} · {weekly.KIND_NAME[kind]} · {text}"
             self.wk_fail_at = 0.0
+            QTimer.singleShot(5000, self.weekly_tick)      # следом — следующие итоги, если тоже пора
         else:
             self.wk_fail_at = time.time()
+            w["last_result"] = f"{datetime.datetime.now():%d.%m %H:%M} · не отправилось: {text}"
             if hasattr(self, "tray"):
-                self.tray.showMessage(APP_TITLE, "Итоги недели не отправились: " + text,
+                self.tray.showMessage(APP_TITLE, f"Итоги {weekly.KIND_NAME[kind]} не отправились: " + text,
                                       QSystemTrayIcon.MessageIcon.Warning, 8000)
         self.save_later()
+
+    def recap_nudge(self):
+        """С 15 декабря по 15 января — один раз напомнить, что итоги года готовы (клик — показать)."""
+        today = datetime.date.today()
+        if not ((today.month == 12 and today.day >= 15) or (today.month == 1 and today.day <= 15)):
+            return
+        year = today.year if today.month == 12 else today.year - 1
+        if self.cfg.get("recap_nudged") == year or not hasattr(self, "tray"):
+            return
+        rep = weekly.year_report(self.stats.data, year)
+        if rep["total"] < 3600:                            # меньше часа музыки — нечего показывать
+            return
+        self.cfg["recap_nudged"] = year
+        self.save_later()
+        top = f"\nИсполнитель года: {rep['top_artists'][0][0]}" if rep["top_artists"] else ""
+        self.tray_message(f"🎉 Итоги {year} готовы", f"Ты слушал музыку {weekly.hm(rep['total'])}.{top}\n"
+                          "Нажми, чтобы посмотреть.", lambda: self.open_recap("year", datetime.date(year, 12, 31)),
+                          timeout=20000)
+
+    def tray_message(self, title, text, on_click=None, timeout=10000):
+        """Уведомление из трея; клик по нему — on_click (ещё 30 с после показа)."""
+        self._tray_click = (on_click, time.time() + timeout / 1000 + 30) if on_click else None
+        self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Information, timeout)
+
+    def on_tray_message(self):
+        act = getattr(self, "_tray_click", None)
+        self._tray_click = None
+        if act and time.time() < act[1]:
+            act[0]()
 
     # ------------------------------------------------------------ эквалайзер звука
     def eq_note(self):
