@@ -123,6 +123,10 @@ def build(win, kind, anchor):
             v["n"] += 1
         albums = sorted(albs.values(), key=lambda v: -v["sec"])[:5]
     r["ui_tracks"], r["ui_artists"], r["ui_albums"] = tracks, artists, albums
+    # названия для репита и волны — как в медиатеке
+    paths = [p for p, _n in r["repeat"]["top"]] + [x[0] for x in (r["repeat"]["chain"], r["repeat"]["day_record"],
+                                                                     r["wave"]["top"]) if x]
+    r["ui_names"] = {p: (title_of(p), artist_of(p)) for p in paths}
     return r
 
 
@@ -167,14 +171,20 @@ class RecapShow(QWidget):
         if r["total"] < 60:
             return ["empty"]
         s = ["intro", "time"]
+        if self.kind != "week" and r["freq"]["days"] >= 7:
+            s.append("freq")
         if r["ui_artists"]:
             s.append("artist")
         if r["ui_tracks"]:
             s.append("tracks")
+        if self._repeat_main():
+            s.append("repeat")
         if len(r["ui_artists"]) > 1:
             s.append("artists")
         if self.kind != "week" and r["ui_albums"]:
             s.append("albums")
+        if r["wave"]["sec"] >= 600:
+            s.append("wave")
         s.append("chart")
         if sum(r.get("tod") or []) >= 600 or r.get("streak", 0) >= 2:
             s.append("habits")
@@ -182,6 +192,16 @@ class RecapShow(QWidget):
             s.append("new")
         s.append("card")
         return s
+
+    def _repeat_main(self):
+        """Главный трек «на репите»: (путь, число, подпись) — рекорд подряд или рекорд за день."""
+        rp = self.r["repeat"]
+        if rp["chain"] and rp["chain"][1] >= 3:
+            return rp["chain"][0], rp["chain"][1], "РАЗ ПОДРЯД"
+        if rp["day_record"] and rp["day_record"][1] >= 4:
+            n = rp["day_record"][1]
+            return rp["day_record"][0], n, plural(n, "РАЗ", "РАЗА", "РАЗ") + " ЗА ОДИН ДЕНЬ"
+        return None
 
     # ---------------------------------------------------------------- управление
     def start(self):
@@ -737,6 +757,223 @@ class RecapShow(QWidget):
             self.text(p, QRectF(box.right() - 190 * u, box.top(), 160 * u, box.height()), weekly.hm(s), 18 * u,
                       CYAN, 3 + k, align=Qt.AlignmentFlag.AlignRight)
 
+    def _since_note(self, p, r, u, key="extra_from"):
+        ef = self.r.get(key)
+        if ef:
+            self.text(p, QRectF(90 * u, r.height() - 70 * u, r.width() * 0.6, 24 * u),
+                      f"плеер записывает это с {ef.day} {weekly.MONTHS[ef.month - 1]} {ef.year}", 13 * u, DIM, 6,
+                      bold=False)
+
+    def s_repeat(self, p, r, u):
+        rr = self.r
+        path, n, word = self._repeat_main()
+        title, artist = rr["ui_names"].get(path, ("", ""))
+        side = min(r.height() * 0.5, r.width() * 0.3)
+        cx = r.width() * 0.08
+        cy = (r.height() - side) / 2 - 10 * u
+        # «пластинка крутится»: несколько колец за обложкой
+        dx, a = self.fx(0)
+        p.save()
+        p.setOpacity(a * 0.6)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for k in range(4):
+            p.setPen(QPen(QColor(47, 211, 255, 160 - k * 35), 2))
+            m = 14 * u * (k + 1)
+            p.drawEllipse(QRectF(cx + dx - m, cy - m, side + 2 * m, side + 2 * m))
+        p.restore()
+        self.cover(p, QRectF(cx, cy, side, side), None if path.startswith("radio:") else path, title, 0)
+        x = cx + side + 70 * u
+        w = r.width() - x - 60 * u
+        self.text(p, QRectF(x, cy, w, 40 * u), "НА РЕПИТЕ", 30 * u, CYAN, 1)
+        self.text(p, QRectF(x - 4 * u, cy + 44 * u, w, 70 * u), title.upper(), 54 * u, WHITE, 2)
+        self.text(p, QRectF(x, cy + 112 * u, w, 30 * u), artist, 22 * u, ICE, 2, bold=False)
+        p.setFont(pfont(120 * u))
+        nw = QFontMetrics(p.font()).horizontalAdvance(str(n))
+        self.text(p, QRectF(x - 6 * u, cy + 150 * u, nw + 30 * u, 140 * u), str(n), 120 * u, WHITE, 3)
+        self.text(p, QRectF(x + nw + 20 * u, cy + 200 * u, w - nw, 60 * u), word, 36 * u, CYAN, 3)
+        rp = rr["repeat"]
+        y = cy + 300 * u
+        plates = []
+        if rp["total"]:
+            plates.append(("ВСЕГО ПОВТОРОВ", f"{rp['total']} {plural(rp['total'], 'раз', 'раза', 'раз')}"))
+        dr = rp["day_record"]
+        if dr and dr[0] != path and dr[1] >= 3:
+            plates.append(("РЕКОРД ДНЯ", f"{rr['ui_names'][dr[0]][0]} — {dr[1]}×"))
+        elif rp["top"] and rp["top"][0][0] != path:
+            t0 = rp["top"][0]
+            plates.append(("ЧАЩЕ ВСЕГО НА ПОВТОР", f"{rr['ui_names'][t0[0]][0]} — {t0[1]}×"))
+        pw = min(360 * u, (w - 16 * u) / max(1, len(plates)))
+        for k, (cap, val) in enumerate(plates):
+            box = self.plate(p, QRectF(x + k * (pw + 16 * u), y, pw, 76 * u), 4 + k)
+            self.text(p, QRectF(box.left() + 28 * u, box.top() + 8 * u, box.width() - 46 * u, 22 * u), cap,
+                      13 * u, CYAN, 4 + k)
+            self.text(p, QRectF(box.left() + 24 * u, box.top() + 32 * u, box.width() - 46 * u, 34 * u), val,
+                      22 * u, WHITE, 4 + k)
+        self._since_note(p, r, u)
+
+    def s_wave(self, p, r, u):
+        import math
+        rr = self.r
+        wv = rr["wave"]
+        L = 90 * u
+        top = r.height() * 0.16
+        # сама волна: несколько синусоид через весь слайд
+        dx, a = self.fx(0)
+        ph = (time.monotonic() - self.t0) * 0.6
+        p.save()
+        p.setOpacity(a)
+        for k, (amp, alpha) in enumerate(((34, 200), (22, 120), (48, 60))):
+            path_ = QPainterPath()
+            y0 = r.height() * 0.62
+            for i in range(0, 121):
+                xx = r.width() * i / 120
+                yy = y0 + amp * u * math.sin(i / 120 * math.pi * (3 + k) + ph + k) * math.sin(i / 120 * math.pi)
+                path_.moveTo(xx, yy) if i == 0 else path_.lineTo(xx, yy)
+            p.setPen(QPen(QColor(47, 211, 255, alpha), (3 - k * 0.7) * u))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path_)
+        p.restore()
+        self.text(p, QRectF(L, top, r.width(), 44 * u), "МОЯ ВОЛНА", 30 * u, CYAN, 0)
+        num, word = big_time(wv["sec"])
+        p.setFont(pfont(130 * u))
+        nw = QFontMetrics(p.font()).horizontalAdvance(num)
+        self.text(p, QRectF(L - 6 * u, top + 36 * u, nw + 30 * u, 150 * u), num, 130 * u, WHITE, 1)
+        self.text(p, QRectF(L + nw + 24 * u, top + 90 * u, 600 * u, 70 * u), word + " В ВОЛНЕ", 48 * u, ICE, 2)
+        self.text(p, QRectF(L, top + 180 * u, r.width() - 2 * L, 30 * u),
+                  f"{round(100 * wv['share'])} % всей твоей музыки — волна подбирала сама", 22 * u, WHITE, 3,
+                  bold=False)
+        plates = []
+        if wv["new"]:
+            plates.append(("НАШЛА НОВОГО", f"{wv['new']} {plural(wv['new'], 'трек', 'трека', 'треков')}"))
+        if wv["plays"]:
+            plates.append(("ВКЛЮЧЕНИЙ ИЗ ВОЛНЫ", str(wv["plays"])))
+        if wv["top"]:
+            plates.append(("ЛЮБИМОЕ В ВОЛНЕ", rr["ui_names"].get(wv["top"][0], ("", ""))[0]))
+        y = r.height() * 0.72
+        pw = min(380 * u, (r.width() - 2 * L - 32 * u) / max(1, len(plates)))
+        for k, (cap, val) in enumerate(plates):
+            box = self.plate(p, QRectF(L + k * (pw + 16 * u), y, pw, 86 * u), 4 + k)
+            self.text(p, QRectF(box.left() + 28 * u, box.top() + 10 * u, box.width() - 46 * u, 22 * u), cap,
+                      13 * u, CYAN, 4 + k)
+            self.text(p, QRectF(box.left() + 24 * u, box.top() + 36 * u, box.width() - 46 * u, 38 * u), val,
+                      26 * u, WHITE, 4 + k)
+        if self._anim.isActive() is False and self.isVisible():
+            QTimer.singleShot(33, self.update)            # волна плывёт, пока открыт этот слайд
+        self._since_note(p, r, u)
+
+    def s_freq(self, p, r, u):
+        rr = self.r
+        fq = rr["freq"]
+        L = 90 * u
+        top = r.height() * 0.12
+        self.text(p, QRectF(L, top, r.width(), 40 * u), "КАК ЧАСТО ЗВУЧИТ МУЗЫКА", 28 * u, CYAN, 0)
+        n = fq["days_with"]
+        num = str(n)
+        p.setFont(pfont(110 * u))
+        nw = QFontMetrics(p.font()).horizontalAdvance(num)
+        self.text(p, QRectF(L - 6 * u, top + 30 * u, nw + 30 * u, 130 * u), num, 110 * u, WHITE, 1)
+        self.text(p, QRectF(L + nw + 24 * u, top + 62 * u, 700 * u, 50 * u),
+                  plural(n, "ДЕНЬ", "ДНЯ", "ДНЕЙ") + " С МУЗЫКОЙ", 40 * u, ICE, 2)
+        self.text(p, QRectF(L + nw + 26 * u, top + 108 * u, 700 * u, 30 * u),
+                  f"из {fq['days']} — это {round(100 * n / max(1, fq['days']))} %", 20 * u, WHITE, 2, bold=False)
+        # календарь: каждый день — клеточка, ярче — больше музыки
+        days = [(d, s) for d, s in rr["days"]]
+        cal = QRectF(L, top + 175 * u, r.width() - 2 * L, r.height() * 0.32)
+        mx = max((s for _d, s in days), default=0) or 1
+        kf = fq["from"]
+        dx, a = self.fx(3)
+        p.save()
+        p.setOpacity(a)
+        if self.kind == "year":
+            first = rr["start"] - _dt.timedelta(days=rr["start"].weekday())
+            cols = 53
+            cell = min(cal.width() / cols, cal.height() / 7.6)
+            for d, s in days:
+                k = (d - first).days
+                cx, cy = cal.left() + (k // 7) * cell + dx, cal.top() + (d.weekday()) * cell
+                self._cell(p, QRectF(cx, cy, cell - 2.5 * u, cell - 2.5 * u), s, mx, d < kf)
+            p.setFont(pfont(12 * u))
+            p.setPen(DIM)
+            for m in range(12):
+                k = (_dt.date(rr["start"].year, m + 1, 1) - first).days // 7
+                p.drawText(QPointF(cal.left() + k * cell + dx, cal.top() + 7 * cell + 16 * u),
+                           weekly.MONTHS_SHORT[m].upper())
+        else:
+            cell = min((r.height() - cal.top() - 60 * u) / 6.6, 64 * u)
+            first = rr["start"]
+            known = dict(days)
+            p.setFont(pfont(12 * u))
+            p.setPen(DIM)
+            for k, wd in enumerate(weekly.DAYS_SHORT):
+                p.drawText(QRectF(cal.left() + k * (cell + 6 * u) + dx, cal.top() - 4 * u, cell, 18 * u),
+                           Qt.AlignmentFlag.AlignCenter, wd.upper())
+            d = first
+            while d <= rr["end"]:
+                k = (d - first).days + first.weekday()
+                cx, cy = cal.left() + (k % 7) * (cell + 6 * u) + dx, cal.top() + 18 * u + (k // 7) * (cell + 6 * u)
+                rc = QRectF(cx, cy, cell, cell)
+                if d in known:
+                    s_ = known[d]
+                    self._cell(p, rc, s_, mx, d < kf)
+                    light = s_ >= 60 and d >= kf and (s_ / mx) ** 0.6 > 0.55
+                    p.setPen(NAVY if light else WHITE)
+                else:                                         # ещё впереди
+                    p.setPen(QPen(QColor(255, 255, 255, 40), 1, Qt.PenStyle.DashLine))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRect(rc)
+                    p.setPen(DIM)
+                p.setFont(pfont(13 * u))
+                p.drawText(rc.adjusted(0, 0, -6 * u, -4 * u), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+                           str(d.day))
+                d += _dt.timedelta(days=1)
+        p.restore()
+        plates = []
+        if fq["sessions"] and fq["per_day"]:
+            v = f"{fq['per_day']:.1f}".replace(".", ",").replace(",0", "")
+            plates.append(("ВКЛЮЧАЕШЬ МУЗЫКУ", f"~{v} раза в день"))
+        if fq["top_hour"] is not None:
+            plates.append(("ЧАЩЕ ВСЕГО ВКЛЮЧАЕШЬ", f"в {fq['top_hour']:02d}:00"))
+        if fq["longest_gap"]:
+            g = fq["longest_gap"]
+            plates.append(("САМЫЙ ДЛИННЫЙ ПЕРЕРЫВ", f"{g} {plural(g, 'день', 'дня', 'дней')}"))
+        elif n == fq["days"]:
+            plates.append(("БЕЗ ПЕРЕРЫВОВ", "каждый день с музыкой"))
+        if self.kind == "year":
+            y = cal.top() + 7.6 * min(cal.width() / 53, cal.height() / 7.6) + 30 * u
+        else:
+            y = cal.bottom() + 16 * u
+        pw = min(360 * u, (r.width() - 2 * L - 32 * u) / max(1, len(plates)))
+        x0 = L if self.kind == "year" else L + 7 * (cell + 6 * u) + 40 * u
+        if self.kind != "year":                       # месяц: плашки справа от календаря
+            pw = min(420 * u, r.width() - x0 - L)
+            for k, (cap, val) in enumerate(plates):
+                box = self.plate(p, QRectF(x0, cal.top() + 18 * u + k * 96 * u, pw, 82 * u), 4 + k)
+                self.text(p, QRectF(box.left() + 28 * u, box.top() + 10 * u, box.width() - 46 * u, 22 * u), cap,
+                          13 * u, CYAN, 4 + k)
+                self.text(p, QRectF(box.left() + 24 * u, box.top() + 34 * u, box.width() - 46 * u, 36 * u), val,
+                          24 * u, WHITE, 4 + k)
+        else:
+            for k, (cap, val) in enumerate(plates):
+                box = self.plate(p, QRectF(L + k * (pw + 16 * u), y, pw, 82 * u), 4 + k)
+                self.text(p, QRectF(box.left() + 28 * u, box.top() + 10 * u, box.width() - 46 * u, 22 * u), cap,
+                          13 * u, CYAN, 4 + k)
+                self.text(p, QRectF(box.left() + 24 * u, box.top() + 34 * u, box.width() - 46 * u, 36 * u), val,
+                          24 * u, WHITE, 4 + k)
+        if fq["sessions"]:
+            self._since_note(p, r, u)
+
+    def _cell(self, p, rect, s, mx, unknown):
+        p.setPen(Qt.PenStyle.NoPen)
+        if unknown:
+            p.setBrush(QColor(255, 255, 255, 12))
+        elif s < 60:
+            p.setBrush(QColor(255, 255, 255, 28))
+        else:
+            t = min(1.0, (s / mx) ** 0.6)
+            c = QColor(int(22 + (191 - 22) * t), int(128 + (244 - 128) * t), int(201 + (255 - 201) * t))
+            p.setBrush(c)
+        p.drawRect(rect)
+
     def s_card(self, p, r, u):
         h = r.height() - 130 * u
         w = h * 1080 / 1350
@@ -769,12 +1006,20 @@ class RecapShow(QWidget):
         if sum(tod) >= 600:
             k = max(range(4), key=lambda i: tod[i])
             facts.append(("ЧАЩЕ ВСЕГО", weekly.TOD[k] + f" · {round(100 * tod[k] / sum(tod))} %"))
+        fq = rr["freq"]
+        if fq["days"] >= 7:
+            facts.append(("ДНЕЙ С МУЗЫКОЙ", f"{fq['days_with']} из {fq['days']}"))
+        rm = self._repeat_main()
+        if rm:
+            facts.append(("НА РЕПИТЕ", f"{rr['ui_names'][rm[0]][0]} · {rm[1]}×"))
+        if rr["wave"]["sec"] >= 600:
+            facts.append(("МОЯ ВОЛНА", f"{weekly.hm(rr['wave']['sec'])} · {round(100 * rr['wave']['share'])} %"))
         facts.append(("ИСПОЛНИТЕЛЕЙ", str(rr["artists_count"])))
         if rr.get("new_artists"):
             facts.append(("ОТКРЫТИЙ", str(len(rr["new_artists"]))))
         y = card.top() + 130 * u
         fw = r.width() - x - 60 * u
-        for k, (cap, val) in enumerate(facts[:6]):
+        for k, (cap, val) in enumerate(facts[:7]):
             box = self.plate(p, QRectF(x, y + k * 62 * u, fw, 52 * u), 2 + k, line=CYAN_D)
             self.text(p, QRectF(box.left() + 28 * u, box.top(), 190 * u, box.height()), cap, 14 * u, CYAN, 2 + k)
             self.text(p, QRectF(box.left() + 220 * u, box.top(), box.width() - 250 * u, box.height()), val, 20 * u,
@@ -825,6 +1070,17 @@ def paint_card(p, R, r, covers):
     sub = f"{r['plays']} включений · {r['distinct']} треков"
     cmp = weekly.compare_text(r)
     t(QRectF(70, 460, 940, 40), sub + (f" · {cmp}" if cmp else ""), 26, ICE, bold=False)
+    more = []
+    fq = r.get("freq") or {}
+    if fq.get("days", 0) >= 7:
+        more.append(f"{fq['days_with']} {plural(fq['days_with'], 'день', 'дня', 'дней')} с музыкой")
+    rp = (r.get("repeat") or {}).get("chain")
+    if rp and rp[1] >= 3:
+        more.append(f"на репите — {rp[1]} раз подряд")
+    if (r.get("wave") or {}).get("sec", 0) >= 600:
+        more.append(f"в волне {round(100 * r['wave']['share'])} %")
+    if more:
+        t(QRectF(70, 494, 940, 34), " · ".join(more), 22, CYAN, bold=False)
     # исполнитель
     y = 540
     arts = r.get("ui_artists") or []

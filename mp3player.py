@@ -1456,6 +1456,8 @@ class Mp3Widget(QWidget):
         # «Назад» после 3 секунд — в начало трека
         if delta < 0 and user and self.player.position() > 3000 and not self.radio:
             self.player.setPosition(0)
+            if self._play_counted:                   # уже засчитан — сначала ещё раз: репит
+                self._listened, self._play_counted = 0.0, False
             self.wave_feedback(+1.0)                 # вернул в начало — нравится, давай больше похожего
             return
         n = len(self.order)
@@ -2824,6 +2826,7 @@ class Mp3Widget(QWidget):
             if self.repeat == "one":
                 self.player.setPosition(0)
                 self.player.play()
+                self._listened, self._play_counted = 0.0, False     # новый круг — ещё одно прослушивание (репит)
             elif self.repeat == "off" and self.pos_in_order >= len(self.order) - 1:
                 self.player.stop()
             else:
@@ -3863,13 +3866,15 @@ class Mp3Widget(QWidget):
             self.mini.update()
         if self.is_playing() and self.loaded_path:      # статистика: время и «прослушивания»
             key = (f"radio:{self.station}:{self.artist} - {self.title}" if self.radio else self.loaded_path)
-            self.stats.add_time(key, dt, self.title, self.artist)
+            wave = self.wave_active()
+            self.stats.add_time(key, dt, self.title, self.artist, wave=wave)
+            self.stats.touch()                                  # «включил музыку» — для итогов: как часто
             self._listened += dt
             dur = self.player.duration()
             if not self._play_counted and (dur > 0 or self.radio) and self._listened >= (
                     30.0 if self.radio else min(30.0, dur / 2000.0)):
                 self._play_counted = True
-                self.stats.add_play(key)
+                self.stats.add_play(key, wave=wave)
                 if key and not self.radio:            # «Недавно играло» на главной медиатеки
                     rec = [p for p in (self.cfg.get("recent") or []) if p != key]
                     self.cfg["recent"] = ([key] + rec)[:40]

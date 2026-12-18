@@ -124,5 +124,34 @@ st3 = load(data3)
 weekly.year_report(st3.data, TODAY.year)
 check(True, "файл без since читается")
 
+# 9. репит, волна, включения музыки (пишутся с обновления)
+st9 = load(make(since=TODAY.replace(day=1).isoformat(), daily_days=3, days_days=3))
+A, B = "C:\\Music\\Rep - One.mp3", "C:\\Music\\Wave - New.mp3"
+for _ in range(5):                          # репит: 5 раз подряд
+    st9.add_play(A)
+st9.add_play(B, wave=True)                  # волна нашла новый трек
+st9.add_time(B, 900.0, "New", "Wave", wave=True)
+st9.add_play(A)                             # снова A — цепочка началась заново
+t0 = 1_800_000_000.0
+st9.touch(now=t0, hour=21)
+st9.touch(now=t0 + 60)                      # музыка продолжается — не новое включение
+st9.touch(now=t0 + 4000, hour=22)           # после часа тишины — новое
+dd = st9.data
+check(dd["tracks"][A].get("r") == 4, "репит: 4 повтора после первого")
+day_s = dd["daily"][TODAY.isoformat()]
+check(day_s[A].get("rc") == 5 and day_s[A].get("r") == 4, "рекорд подряд — 5")
+check(day_s[B].get("wn") == 1 and day_s[B].get("wp") == 1 and day_s[B].get("ws") == 900.0, "волна: новый трек и время")
+ses = list(dd["sess"].values())
+check(sum(x["n"] for x in ses) == 2, "включения: два (полчаса тишины — новое)")
+rr = weekly.month_report(dd, TODAY)
+check(rr["repeat"]["chain"] == (A, 5) and rr["repeat"]["total"] == 4, "итоги: репит")
+check(rr["repeat"]["day_record"][1] >= 6, "итоги: рекорд за день (из md)")
+check(rr["wave"]["new"] == 1 and abs(rr["wave"]["sec"] - 900) < 1, "итоги: волна")
+check(rr["freq"]["days_with"] >= 1 and rr["freq"]["days"] >= 1, "итоги: дни с музыкой")
+e9 = weekly.build_embed(rr)
+txt = "\n".join(f["value"] for f in e9["fields"])
+check("На репите" in txt and "Rep - One" not in txt and "One" in txt, "Discord: строка репита с названием")
+check("Моя волна" in txt, "Discord: строка волны")
+
 print("ИТОГО:", "ошибок нет" if not fails else f"{len(fails)} ошибок")
 sys.exit(1 if fails else 0)
