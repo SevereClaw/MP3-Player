@@ -1205,8 +1205,12 @@ class WavePanel(QWidget):
         """Окно настройки: занятие, настроение, язык — как в Яндекс Музыке."""
         if not hasattr(self.o, "set_wave_tune"):
             return
-        sfx("select")
+        # звук нажатия кнопка играет сама. Окно открыто, и нажали снова — Qt закрывает его этим же
+        # нажатием: тогда не открываем заново, кнопка работает как переключатель
+        if time.monotonic() - getattr(self, "_tune_closed", 0.0) < 0.3:
+            return
         pop = WaveTune(self.o, self.sync)
+        pop.closed = lambda: setattr(self, "_tune_closed", time.monotonic())
         pop.adjustSize()
         g = self.tune_btn.mapToGlobal(QPointF(0, self.tune_btn.height() + 6).toPoint())
         scr = self.screen().availableGeometry() if self.screen() else None
@@ -1411,8 +1415,13 @@ class WaveTune(QFrame):
         for (k, v), c in self.chips.items():
             c.setChecked(t[k] == v)
 
-    def choose(self, key, val):
-        sfx("select")
+    def hideEvent(self, e):
+        cb = getattr(self, "closed", None)
+        if cb:
+            cb()
+        super().hideEvent(e)
+
+    def choose(self, key, val):                  # звук нажатия играет сама кнопка
         self.o.set_wave_tune(key, val)
         self.sync()
         if self.on_change:

@@ -91,6 +91,30 @@ check("после настройки кнопка — «Настроено»", "
 w.tick()
 save("wave_home.jpg", w)
 
+# 1б. одно нажатие — один щелчок, а не два; повторное нажатие закрывает окно
+import library_ui as _lu  # noqa: E402
+from PySide6.QtCore import Qt as _Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+heard = []
+_lu._SFX["obj"] = type("S", (), {"play": lambda self, k: heard.append(k)})()
+QTest.mouseClick(wave.tune_btn, _Qt.MouseButton.LeftButton)
+app.processEvents()
+pops = [x for x in app.topLevelWidgets() if isinstance(x, _lu.WaveTune) and x.isVisible()]
+check("«Настроено»: один щелчок на нажатие", heard.count("select") == 1, heard)
+check("…и окно открылось", len(pops) == 1)
+heard.clear()
+pops[0].chips[("mood", "calm")].click()
+app.processEvents()
+check("вариант в окне: один щелчок", heard.count("select") == 1, heard)
+owner.set_wave_tune("mood", "up")
+pops[0].close()                                   # так Qt закрывает окно нажатием мимо него
+QTest.mouseClick(wave.tune_btn, _Qt.MouseButton.LeftButton)
+app.processEvents()
+check("нажал, пока окно было открыто, — оно закрылось, а не открылось снова",
+      not [x for x in app.topLevelWidgets() if isinstance(x, _lu.WaveTune) and x.isVisible()])
+wave._tune_closed = 0.0
+_lu._SFX["obj"] = None
+
 # 2. окно настройки
 from library_ui import WaveTune  # noqa: E402
 pop = WaveTune(owner, wave.sync)
