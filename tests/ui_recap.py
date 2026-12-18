@@ -43,26 +43,37 @@ ps = list(lib.items)
 random.seed(7)
 today = dt.date.today()
 weights = {p: (len(ps) - i) ** 1.4 for i, p in enumerate(ps)}
-days, daily, monthly, tr = {}, {}, {}, {}
+days, daily, monthly, tr, sess = {}, {}, {}, {}, {}
 d = dt.date(today.year, 3, 4)
 while d <= today:
     mood = 0.5 + 0.5 * random.random()
     if random.random() < 0.12:
         d += dt.timedelta(days=1); continue
+    sess[d.isoformat()] = {"n": random.randint(1, 5), "h": {str(random.choice([8, 13, 21, 21, 22, 23])): 1}}
+    prev = None
     for p in random.choices(ps, weights=[weights[x] for x in ps], k=random.randint(4, 14)):
         s = random.randint(150, 260) * mood
+        wave_ = random.random() < 0.3
         days[d.isoformat()] = days.get(d.isoformat(), 0) + s
         m = monthly.setdefault(d.isoformat()[:7], {}).setdefault(p, {"s": 0.0, "p": 0})
         m["s"] += s; m["p"] += 1
+        if wave_:
+            m["ws"] = m.get("ws", 0) + s; m["wp"] = m.get("wp", 0) + 1
+            if random.random() < 0.05: m["wn"] = 1
+        if p == prev:
+            m["r"] = m.get("r", 0) + 1; m["rc"] = max(m.get("rc", 0), random.randint(2, 9))
+        prev = p
         if (today - d).days < 70:
             x = daily.setdefault(d.isoformat(), {}).setdefault(p, {"s": 0.0, "p": 0})
             x["s"] += s; x["p"] += 1
+        m["md"] = max(m.get("md", 0), random.randint(1, 4))
         t = tr.setdefault(p, {"sec": 0.0, "plays": 0, "hp": [0, 0, 0, 0]})
         t["sec"] += s; t["plays"] += 1
         t["hp"][random.choices([0, 1, 2, 3], weights=[3, 1, 3, 6])[0]] += s
     d += dt.timedelta(days=1)
 sdata = {"days": days, "daily": daily, "monthly": monthly, "monthly_since": f"{today.year}-03-04",
-         "since": f"{today.year}-03-04", "tracks": tr}
+         "since": f"{today.year}-03-04", "tracks": tr, "sess": sess, "extra_since": f"{today.year}-03-04"}
+monthly[f"{today.year}-07"][ps[6]]["rc"] = 14            # «Группа крови» 14 раз подряд
 
 
 CROSSFADES = {"Выключен": 0, "2 сек": 2000, "4 сек": 4000}

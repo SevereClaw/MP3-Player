@@ -149,6 +149,41 @@ def period_report(data, d0, d1, kind="week"):
             k = s / sum(hp)
             for i in range(4):
                 tod[i] += hp[i] * k
+    # репит, «Моя волна», рекорд за день — пишутся с обновления (extra_since)
+    ex = stats.period_extra(data, d0, d1)
+    rep_total = sum(int(v.get("r", 0)) for v in ex.values())
+    rep_top = sorted(((p, int(v.get("r", 0))) for p, v in ex.items() if v.get("r")), key=lambda x: -x[1])[:3]
+    chain = max(((p, int(v.get("rc", 0))) for p, v in ex.items() if v.get("rc")), key=lambda x: x[1],
+                default=None)
+    day_rec = max(((p, int(v.get("md", 0))) for p, v in ex.items() if v.get("md")), key=lambda x: x[1],
+                  default=None)
+    w_sec = sum(float(v.get("ws", 0)) for v in ex.values())
+    w_top = max(((p, float(v.get("ws", 0))) for p, v in ex.items() if v.get("ws")), key=lambda x: x[1],
+                default=None)
+    extra_since = data.get("extra_since") or ""
+    repeat = {"total": rep_total, "top": rep_top, "chain": chain, "day_record": day_rec}
+    wave = {"sec": w_sec, "plays": sum(int(v.get("wp", 0)) for v in ex.values()),
+            "new": sum(int(v.get("wn", 0)) for v in ex.values()), "top": w_top,
+            "share": w_sec / total if total else 0.0}
+    # как часто: дни с музыкой (из «days» — известно и за прошлое) и включения (с обновления)
+    kf = max(d0, stats.known_from(data), dt.date.fromisoformat(data["since"]) if data.get("since") else d0)
+    last = min(d1, today)
+    span_days = [(d, s) for d, s in days if kf <= d <= last]
+    with_music = sum(1 for _d, s in span_days if s >= 60)
+    gap, cur_gap, seen = 0, 0, False
+    for _d, s in span_days:
+        if s >= 60:
+            seen, cur_gap = True, 0
+        elif seen:
+            cur_gap += 1
+            gap = max(gap, cur_gap)
+    n_sess, hours, sess_days = stats.sessions(data, d0, d1)
+    freq = {"days_with": with_music, "days": len(span_days), "from": kf, "longest_gap": gap,
+            "sessions": n_sess, "sess_days": sess_days,
+            "per_day": (n_sess / max(1, sum(1 for d, s in span_days if s >= 60 and d.isoformat() >= extra_since)))
+            if n_sess else 0.0,
+            "top_hour": max(hours, key=hours.get) if hours else None}
+    extra_from = dt.date.fromisoformat(extra_since) if extra_since and extra_since > d0.isoformat() else None
     # открытия: исполнители, которых раньше не слушал (если есть хотя бы 3 месяца истории до периода)
     new_artists = None
     if kind != "week" and _known(data, d0 - dt.timedelta(days=90)):
@@ -188,6 +223,9 @@ def period_report(data, d0, d1, kind="week"):
         "buckets": buckets, "best_bucket": best_bucket,
         "streak": streak, "streak_end": streak_end,
         "tod": tod, "new_artists": new_artists, "full_from": full_from,
+        "repeat": repeat, "wave": wave, "freq": freq, "extra_from": extra_from,
+        "names": {p: _title_of(p, meta.get(p)) for p in
+                  [x[0] for x in rep_top] + [x[0] for x in (chain, day_rec, w_top) if x]},
     }
 
 
@@ -332,6 +370,26 @@ def build_embed(r, thumb=None):
     tt = tod_text(r)
     if tt:
         extra.append(f"Слушаешь {tt}")
+    rp = r.get("repeat") or {}
+    meta_t = lambda p: _title_of(p, None) if p else ""
+    if rp.get("chain") and rp["chain"][1] >= 3:
+        p, n = rp["chain"]
+        extra.append(f"На репите: **{r.get('names', {}).get(p) or meta_t(p)}** — {n} раз подряд")
+    elif rp.get("day_record") and rp["day_record"][1] >= 4:
+        p, n = rp["day_record"]
+        extra.append(f"Рекорд дня: **{r.get('names', {}).get(p) or meta_t(p)}** — {n} {plays_word(n)} за день")
+    wv = r.get("wave") or {}
+    if wv.get("sec", 0) >= 600:
+        line = f"Моя волна: **{hm(wv['sec'])}** ({round(100 * wv['share'])} % музыки)"
+        if wv.get("new"):
+            line += f" · нашла **{wv['new']}** новых трек."
+        extra.append(line)
+    fq = r.get("freq") or {}
+    if fq.get("days", 0) >= 3:
+        line = f"Музыка звучала **{fq['days_with']} {days_word(fq['days_with'])}** из {fq['days']}"
+        if fq.get("sessions") and fq.get("per_day"):
+            line += f" · включаешь ~**{fq['per_day']:.1f}** раза в день".replace(".", ",")
+        extra.append(line)
     if r.get("new_artists"):
         na = r["new_artists"]
         extra.append(f"Открытия: **{len(na)}** новых исполнителей — " + ", ".join(a for a, _s in na[:3]))

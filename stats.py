@@ -3,6 +3,7 @@
 import datetime as _dt
 import json
 import os
+import time
 
 DAY_NAMES = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]
 
@@ -53,7 +54,17 @@ class Stats:
         """Помесячный архив (что слушал за месяц) — для итогов месяца и года: потрековые «daily»
         живут только 10 недель. Первый раз собираем его из того, что ещё есть в «daily»;
         всё, что слушал раньше, остаётся только в общих суммах — см. early()."""
+        if not self.data.get("extra_since"):          # с этого дня — репит, волна и включения музыки
+            self.data["extra_since"] = _dt.date.today().isoformat()
+            self.dirty = True
         if isinstance(self.data.get("monthly"), dict) and self.data.get("monthly_since"):
+            if self.data.get("monthly_v", 1) < 2:     # рекорд «раз за день» — из того, что есть в daily
+                for day, items in (self.data.get("daily") or {}).items():
+                    for path, d in items.items():
+                        m = self._monthly(day, path)
+                        m["md"] = max(int(m.get("md", 0)), int(d.get("p", 0)))
+                self.data["monthly_v"] = 2
+                self.dirty = True
             return
         monthly = {}
         daily = self.data.get("daily") or {}
@@ -65,7 +76,9 @@ class Stats:
                     m["s"] = m.get("s", 0.0) + float(d["s"])
                 if d.get("p"):
                     m["p"] = m.get("p", 0) + int(d["p"])
+                    m["md"] = max(int(m.get("md", 0)), int(d["p"]))   # больше всего раз за один день
         self.data["monthly"] = monthly
+        self.data["monthly_v"] = 2
         self.data["monthly_since"] = min(daily) if daily else _dt.date.today().isoformat()
         self.dirty = True
 
@@ -73,7 +86,7 @@ class Stats:
         return self.data.setdefault("monthly", {}).setdefault(day[:7], {}).setdefault(track, {})
 
     # ------------------------------------------------------------ запись
-    def add_time(self, track, sec, title="", artist="", today=None, hour=None):
+    def add_time(self, track, sec, title="", artist="", today=None, hour=None, wave=False):
         if not track or sec <= 0:
             return
         t = self.data["tracks"].setdefault(track, {"sec": 0.0, "plays": 0})
@@ -95,20 +108,51 @@ class Stats:
         d["s"] = d.get("s", 0.0) + sec               # без округления: кусочки по 0,02 с иначе теряются
         m = self._monthly(day, track)                # для итогов месяца и года
         m["s"] = m.get("s", 0.0) + sec
+        if wave:                                     # играло в «Моей волне»
+            d["ws"] = d.get("ws", 0.0) + sec
+            m["ws"] = m.get("ws", 0.0) + sec
         self.dirty = True
 
+    def touch(self, now=None, hour=None, gap=1800):
+        """Музыка играет. Если перед этим полчаса тишины — это новое «включение музыки» (для итогов: как часто
+        и в котором часу включаешь)."""
+        now = time.time() if now is None else now
+        if now - float(self.data.get("last_play_at") or 0) > gap:
+            dt_ = _dt.datetime.fromtimestamp(now)
+            ss = self.data.setdefault("sess", {}).setdefault(dt_.date().isoformat(), {"n": 0, "h": {}})
+            ss["n"] += 1
+            h = str(dt_.hour if hour is None else hour)
+            ss["h"][h] = ss["h"].get(h, 0) + 1
+            self.dirty = True
+        self.data["last_play_at"] = now
     def _daily(self, day, track):
         return self.data.setdefault("daily", {}).setdefault(day, {}).setdefault(track, {})
 
-    def add_play(self, track):
+    def add_play(self, track, wave=False, today=None):
         if track:
+            day = (today or _dt.date.today()).isoformat()
             t = self.data["tracks"].setdefault(track, {"sec": 0.0, "plays": 0})
+            first = int(t.get("plays", 0)) == 0
             t["plays"] = t.get("plays", 0) + 1
-            t["last"] = _dt.date.today().isoformat()       # для «Давно не слушал»
-            d = self._daily(_dt.date.today().isoformat(), track)
+            t["last"] = day                                 # для «Давно не слушал»
+            d = self._daily(day, track)
             d["p"] = d.get("p", 0) + 1
-            m = self._monthly(_dt.date.today().isoformat(), track)
+            m = self._monthly(day, track)
             m["p"] = m.get("p", 0) + 1
+            m["md"] = max(int(m.get("md", 0)), d["p"])     # больше всего раз за один день
+            # репит: тот же трек сразу ещё раз (повтор трека, «назад» в начало, включил снова)
+            chain = int(self.data.get("chain") or 0) + 1 if self.data.get("last_play") == track else 1
+            self.data["last_play"], self.data["chain"] = track, chain
+            if chain >= 2:
+                for x in (d, m):
+                    x["r"] = x.get("r", 0) + 1
+                    x["rc"] = max(int(x.get("rc", 0)), chain)
+                t["r"] = t.get("r", 0) + 1
+            if wave:
+                for x in (d, m):
+                    x["wp"] = x.get("wp", 0) + 1
+                    if first:                               # волна нашла трек, который ни разу не играл
+                        x["wn"] = 1
             self.dirty = True
 
     def save(self):
@@ -126,6 +170,12 @@ class Stats:
             for d in items.values():
                 if "s" in d:
                     d["s"] = round(d["s"], 1)
+                if "ws" in d:
+                    d["ws"] = round(d["ws"], 1)
+        for items in daily.values():
+            for d in items.values():
+                if "ws" in d:
+                    d["ws"] = round(d["ws"], 1)
         try:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -273,3 +323,57 @@ def day_seconds(data, d0, d1):
         out.append((d, float(days.get(d.isoformat(), 0.0))))
         d += _dt.timedelta(days=1)
     return out
+
+
+EXTRA = ("r", "rc", "ws", "wp", "wn", "md")       # репит, рекорд подряд, волна: сек / включений / новых, рекорд за день
+
+
+def period_extra(data, d0, d1):
+    """{путь: {r, rc, ws, wp, wn, md}} за d0..d1. Целые месяцы — из «monthly», иначе по дням из «daily»
+    (там md — сколько раз за день). rc и md — максимум, остальное — сумма."""
+    out = {}
+
+    def add(path, x, md=None):
+        v = out.setdefault(path, {})
+        for k in ("r", "ws", "wp", "wn"):
+            if x.get(k):
+                v[k] = v.get(k, 0) + x[k]
+        for k, val in (("rc", x.get("rc")), ("md", x.get("md") if md is None else md)):
+            if val:
+                v[k] = max(v.get(k, 0), val)
+    nxt = (d1.replace(day=28) + _dt.timedelta(days=4)).replace(day=1)
+    if d0.day == 1 and d1 == nxt - _dt.timedelta(days=1):
+        monthly = data.get("monthly") or {}
+        m = d0
+        while m <= d1:
+            for path, x in (monthly.get(m.isoformat()[:7]) or {}).items():
+                add(path, x)
+            m = (m.replace(day=28) + _dt.timedelta(days=4)).replace(day=1)
+    else:
+        daily = data.get("daily") or {}
+        d = d0
+        while d <= d1:
+            for path, x in (daily.get(d.isoformat()) or {}).items():
+                add(path, x, md=int(x.get("p", 0)))
+            d += _dt.timedelta(days=1)
+    return out
+
+
+def sessions(data, d0, d1):
+    """(сколько раз включал музыку, {час: раз}, дней с записью включений) за d0..d1."""
+    ss = data.get("sess") or {}
+    n, hours, known = 0, {}, 0
+    d = d0
+    while d <= d1:
+        x = ss.get(d.isoformat())
+        if x:
+            n += int(x.get("n", 0))
+            for h, c in (x.get("h") or {}).items():
+                hours[int(h)] = hours.get(int(h), 0) + int(c)
+        d += _dt.timedelta(days=1)
+    since = data.get("extra_since") or ""
+    if since:
+        a = max(d0, _dt.date.fromisoformat(since))
+        b = min(d1, _dt.date.today())
+        known = max(0, (b - a).days + 1)
+    return n, hours, known
