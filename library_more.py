@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
                                QListView, QAbstractItemView, QInputDialog, QMessageBox, QFileDialog, QMenu)
 
 import library as libmod
-from library_ui import (ListModel, TileDelegate, TrackView, TrackDelegate, NavButton, P3Action, P3Chip,
+from library_ui import (ImageLRU, ListModel, TileDelegate, TrackView, TrackDelegate, NavButton, P3Action, P3Chip,
                         WavePanel, pfont, skew_poly, fmt_ms, fmt_total, placeholder,
                         NAVY, NAVY2, DEEP, CYAN, CYAN_D, ICE, WHITE, DIM)
 
@@ -141,7 +141,7 @@ class Playlists:
         self.save()
 
 
-_MOSAIC = {}
+_MOSAIC = ImageLRU(16 << 20)
 
 
 def playlist_image(win, pl):
@@ -165,10 +165,15 @@ def playlist_image(win, pl):
             break
     if not picks:
         return None
+    full = tuple((p, win.covers.rev(p)) for p in picks)      # собрана из всех обложек — сами они уже не нужны
+    out = _MOSAIC.get(full)
+    if out is not None:
+        return out
     imgs = [win.covers.get(p) for p in picks]
-    key = tuple((p, im.cacheKey() if im is not None else 0) for p, im in zip(picks, imgs))
-    if key in _MOSAIC:
-        return _MOSAIC[key]
+    key = full if all(im is not None for im in imgs) else (full, tuple(im is not None for im in imgs))
+    out = _MOSAIC.get(key)
+    if out is not None:
+        return out
     S = 360
     out = QImage(S, S, QImage.Format.Format_RGB32)
     out.fill(NAVY)
@@ -188,8 +193,6 @@ def playlist_image(win, pl):
                   if im is not None else placeholder(h, p))
             pt.drawPixmap((i % 2) * h, (i // 2) * h, pm)
     pt.end()
-    if len(_MOSAIC) > 300:
-        _MOSAIC.clear()
     _MOSAIC[key] = out
     return out
 

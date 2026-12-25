@@ -30,6 +30,7 @@ class Stats:
         except Exception:
             pass
         self.dirty = False
+        self._saved_at = time.monotonic()
         self._repair_daily()
         self._init_monthly()
 
@@ -168,8 +169,9 @@ class Stats:
             t["sk"] = min(6.0, round(float(t.get("sk") or 0) + 1.0, 1))
             self.dirty = True
 
-    def save(self):
-        if not self.dirty:
+    def save(self, min_gap=0.0):
+        """min_gap — не переписывать файл чаще, чем раз в столько секунд: он бывает в несколько мегабайт."""
+        if not self.dirty or time.monotonic() - self._saved_at < min_gap:
             return
         # «days» (одно число на день) не обрезаем: это итоги года и графики «по месяцам».
         daily = self.data.get("daily") or {}
@@ -195,6 +197,7 @@ class Stats:
                 json.dump(self.data, f, ensure_ascii=False)
             os.replace(tmp, self.path)
             self.dirty = False
+            self._saved_at = time.monotonic()
         except Exception as e:
             print("stats save:", e)
 

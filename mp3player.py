@@ -719,7 +719,7 @@ class Mp3Widget(QWidget):
         self.loud_worker = None
         self.loud_gains = []                      # поправки уже измеренных — для «средней»
         if loudness.np is not None:
-            self.loud_worker = loudness.make_worker(self.loud_cache)
+            self.loud_worker = loudness.make_worker(self.loud_cache, hold=fullscreen.game_running)
             self.loud_worker.measured.connect(self.on_loudness)
             self.loud_worker.start(QThread.Priority.LowestPriority)
         self.player.set_crossfade(int(self.cfg.get("crossfade", 4000)))
@@ -962,8 +962,9 @@ class Mp3Widget(QWidget):
             print("cfg paths:", e)
         return cfg
 
-    def save_cfg(self):
-        self.stats.save()
+    def save_cfg(self, final=False):
+        # громкость покрутили, трек сменился — настройки пишем сразу, а большой файл статистики — раз в 2 минуты
+        self.stats.save(min_gap=0.0 if final else 120.0)
         self.remember_position()
         self.remember_folder_state()
         cur = self.current_path()
@@ -1982,7 +1983,7 @@ class Mp3Widget(QWidget):
         try:
             self.remember_position()
             self.remember_folder_state()
-            self.save_cfg()
+            self.save_cfg(final=True)
             updater.apply_folder(new_dir, "MP3Player", "MP3Player.exe",
                                  restart_args=["--updated"], restart=restart)
         except Exception as e:
@@ -4149,9 +4150,47 @@ class Mp3Widget(QWidget):
             round(LCD_BG.green() + (LCD_BG_LIT.green() - LCD_BG.green()) * lit),
             round(LCD_BG.blue() + (LCD_BG_LIT.blue() - LCD_BG.blue()) * lit))
 
-        # фон экрана
         path = QPainterPath()
         path.addRoundedRect(SCREEN, SCREEN_R, SCREEN_R)
+        self.paint_lcd_back(p, path, bg)
+        p.save()
+        p.setClipPath(path)
+        # система координат текста: у «стоячего» экрана повёрнута на 90°
+        t, L, T = self.lcd_geom()
+        p.setTransform(t, True)
+        self.paint_content(p, L, T, now)
+        p.restore()
+
+    def paint_lcd_back(self, p, path, bg):
+        """Фон экрана с сеткой ЖК. Сетка — сотни линий, рисовать их в каждом кадре — это больше половины работы
+        плеера; поэтому рисуем один раз и держим готовую картинку, пока не сменятся размер, поворот или цвет."""
+        t = p.worldTransform()                            # без масштаба экрана Windows: он учтён в dpr
+        if not t.isAffine() or self.tilted():             # 3D-наклон: каждый кадр другой, запоминать нечего
+            self.draw_lcd_back(p, path, bg)
+            return
+        dpr = p.device().devicePixelRatioF()
+        key = (bg.rgba(), dpr, SCREEN.getRect(), SCREEN_R,
+               t.m11(), t.m12(), t.m21(), t.m22(), t.dx(), t.dy())
+        # левый верхний угол — кратно 4: при масштабе Windows 125/150/175 % это целый пиксель, без размытия
+        b = t.mapRect(SCREEN)
+        x, y = math.floor((b.left() - 1) / 4) * 4, math.floor((b.top() - 1) / 4) * 4
+        if self.__dict__.get("_lcd_back_key") != key:
+            pm = QPixmap(math.ceil((b.right() + 1 - x) * dpr), math.ceil((b.bottom() + 1 - y) * dpr))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            q = QPainter(pm)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing)
+            q.setTransform(t * QTransform.fromTranslate(-x, -y))
+            self.draw_lcd_back(q, path, bg)
+            q.end()
+            self._lcd_back, self._lcd_back_key = pm, key
+        p.save()
+        p.resetTransform()
+        p.drawPixmap(QPointF(x, y), self._lcd_back)
+        p.restore()
+
+    @staticmethod
+    def draw_lcd_back(p, path, bg):
         g = QLinearGradient(SCREEN.topLeft(), SCREEN.topRight())
         g.setColorAt(0, bg.darker(106))
         g.setColorAt(0.5, bg)
@@ -4174,11 +4213,6 @@ class Mp3Widget(QWidget):
         sh.setColorAt(0, QColor(0, 0, 0, 45))
         sh.setColorAt(1, QColor(0, 0, 0, 0))
         p.fillRect(SCREEN, sh)
-
-        # система координат текста: у «стоячего» экрана повёрнута на 90°
-        t, L, T = self.lcd_geom()
-        p.setTransform(t, True)
-        self.paint_content(p, L, T, now)
         p.restore()
 
     def lcd_font(self, px, bold=True):
@@ -5586,11 +5620,19 @@ class Mp3Widget(QWidget):
             return 1.0
         lufs = self.loud_cache.get(path)
         if lufs is None:                       # ещё не мерили — сразу в начало очереди,
-            self.loud_worker.enqueue([path], front=True)
+            self.loud_worker.enqueue([path] + self.next_files(2), front=True)
             if self.loud_gains:                # а пока — средняя поправка, чтобы не скакало
                 return sum(self.loud_gains[-50:]) / len(self.loud_gains[-50:])
             return 1.0
+        self.loud_worker.enqueue(self.next_files(2), front=True)      # следующие — заранее, чтобы громкость не «ехала»
         return loudness.gain_for(lufs, target)
+
+    def next_files(self, n):
+        """Следующие n треков очереди."""
+        if self.radio or not self.order or not 0 <= self.pos_in_order < len(self.order):
+            return []
+        i = self.pos_in_order + 1
+        return [self.files[j] for j in (self.order[i:i + n] or self.order[:n])]
 
     def queue_loudness(self):
         if self.loud_worker is None or self.norm_target() is None or self.radio or not self.files:
@@ -5922,7 +5964,7 @@ class Mp3Widget(QWidget):
         self.keeper.close()
         self.mini_keeper.close()
         self.mini.hide()
-        self.save_cfg()
+        self.save_cfg(final=True)
         self.hotkeys.unregister()
         self.sysmedia.close()
         self.cover_popup.hide()
@@ -6093,7 +6135,7 @@ def main():
     QTimer.singleShot(200, first_show)
     if "--updated" in sys.argv and w.build:
         QTimer.singleShot(int(BOOT_LEN * 1000) + 600, lambda: w.flash(f"⬆ СБОРКА {w.build}", 3.0))
-    app.aboutToQuit.connect(w.save_cfg)
+    app.aboutToQuit.connect(lambda: w.save_cfg(final=True))
     rc = app.exec()
     lock.unlock()
     return rc

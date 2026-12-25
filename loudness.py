@@ -12,6 +12,7 @@ import json
 import math
 import os
 import threading
+import time
 
 try:
     import numpy as np
@@ -295,8 +296,12 @@ def decode_lufs(path, timeout_s=180):
     return meter.lufs()
 
 
-def make_worker(cache):
-    """Поток-измеритель. Сигнал measured(путь, LUFS или None)."""
+def make_worker(cache, hold=None, rest=15.0):
+    """Поток-измеритель. Сигнал measured(путь, LUFS или None).
+
+    Текущий и ближайшие треки (front=True) меряем сразу. Остальной список — не спеша: после каждого файла
+    отдыхаем в rest раз дольше, чем работали, а пока hold() (идёт игра) — ждём. Раньше весь список мерился
+    подряд, и пока он не кончится, ядро процессора было занято целиком."""
     from collections import deque
     from PySide6.QtCore import QThread, Signal
 
@@ -308,6 +313,8 @@ def make_worker(cache):
             self.cache = cache
             self.queue = deque()
             self.queued = set()
+            self.urgent = set()          # эти — без очереди и без отдыха
+            self.rest_until = 0.0
             self.lock = threading.Lock()
             self.wake = threading.Event()
             self.alive = True
@@ -327,6 +334,7 @@ def make_worker(cache):
                                 pass
                         self.queue.appendleft(p)
                         self.queued.add(k)
+                        self.urgent.add(k)
                 else:
                     for p in items:
                         k = os.path.normcase(p)
@@ -342,13 +350,29 @@ def make_worker(cache):
             self.alive = False
             self.wake.set()
 
+        def _pause(self):
+            """Сколько секунд ещё подождать перед следующим файлом (0 — можно мерить)."""
+            with self.lock:
+                if not self.queue or os.path.normcase(self.queue[0]) in self.urgent:
+                    return 0.0
+            left = self.rest_until - time.monotonic()
+            if left > 0:
+                return left
+            return 5.0 if hold is not None and hold() else 0.0
+
         def run(self):
             since_save = 0
             while self.alive:
+                wait = self._pause()
+                if wait > 0:
+                    self.wake.wait(min(wait, 5.0))           # включили другой трек — разбудят сразу
+                    self.wake.clear()
+                    continue
                 with self.lock:
                     path = self.queue.popleft() if self.queue else None
                     if path:
                         self.queued.discard(os.path.normcase(path))
+                        self.urgent.discard(os.path.normcase(path))
                 if not path:
                     self.cache.save()
                     self.wake.wait(5.0)
@@ -356,6 +380,7 @@ def make_worker(cache):
                     continue
                 if self.cache.get(path) is not None or not os.path.isfile(path):
                     continue
+                t0 = time.monotonic()
                 lufs, src = replaygain_lufs(path), "rg"
                 if lufs is None:
                     src = "m"
@@ -367,6 +392,8 @@ def make_worker(cache):
                 self.cache.put(path, lufs, src)
                 self.done += 1
                 self.measured.emit(path, lufs)
+                now = time.monotonic()
+                self.rest_until = now + min(30.0, (now - t0) * rest)
                 since_save += 1
                 if since_save >= 20:
                     self.cache.save()
