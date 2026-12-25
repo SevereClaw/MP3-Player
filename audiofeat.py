@@ -193,7 +193,7 @@ class FeatureStore:
     def stop(self):
         self._stop = True
 
-    def analyze_all(self, items, enabled=lambda: True, first=(), analyzer=None, rest=2.0, hold=None):
+    def analyze_all(self, items, enabled=lambda: True, first=(), analyzer=None, rest=15.0, hold=None):
         """В фоне разобрать всё, что ещё не разобрано. items — {путь: {"s": размер, "m": время}}.
         hold() == True — подождать (идёт игра: процессор ей нужнее).
         first — пути, которые нужны раньше других (очередь волны). rest — во сколько раз дольше
@@ -211,6 +211,7 @@ class FeatureStore:
         if not todo:
             return False
         self.busy, self._stop = True, False
+        soon = set(first)                                    # очередь волны нужна скоро — с ней отдыхаем меньше
         fn = analyzer or analyze
 
         def work():
@@ -233,11 +234,11 @@ class FeatureStore:
                     feat = fn(p)
                     self.put(p, it.get("s", 0), it.get("m", 0), feat)
                     self.done += 1
-                    if time.time() - last_save > 20:
+                    if time.time() - last_save > 60:
                         last_save = time.time()
                         self.save()
                     if rest:
-                        time.sleep(min(2.0, max(0.02, (time.time() - t0) * rest)))
+                        time.sleep(min(20.0, max(0.02, (time.time() - t0) * (min(rest, 3.0) if p in soon else rest))))
             finally:
                 self.save()
                 self.busy = False

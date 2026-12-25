@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+from collections import OrderedDict
 
 from PySide6.QtCore import (Qt, QTimer, QRect, QRectF, QPoint, QPointF, QSize, QObject, Signal, QModelIndex,
                             QAbstractListModel, QBuffer, QIODevice, QEvent)
@@ -230,6 +231,99 @@ def placeholder(size, seed=""):
     return pm
 
 
+# ---------------------------------------------------------------- кэш картинок с потолком по памяти
+class ImageLRU:
+    """Словарь «ключ → картинка (или None)», который не растёт бесконечно: сверх limit байт выбрасываются те,
+    что дольше всех не нужны. Обложка 360×360 — это 0,5 МБ, и раньше медиатека держала их все: пролистал
+    300 альбомов — плюс 300 МБ до самого выхода.
+
+    Картинки, которые понадобились только что (GRACE секунд), не трогаем, даже если их больше потолка:
+    иначе на большом экране видимые обложки вытесняли бы друг друга и грузились по кругу."""
+    GRACE = 2.0
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.bytes = 0
+        self._d = OrderedDict()              # ключ → [картинка, байт, когда нужна была]
+        self._lock = threading.RLock()       # обложки грузит фоновый поток
+
+    @staticmethod
+    def _size(img):
+        return img.width() * img.height() * max(1, img.depth() // 8) if img is not None else 0
+
+    def get(self, key, default=None):
+        with self._lock:
+            e = self._d.get(key)
+            if e is None:
+                return default
+            e[2] = time.monotonic()
+            self._d.move_to_end(key)
+            return e[0]
+
+    def __contains__(self, key):
+        return key in self._d
+
+    def __len__(self):
+        return len(self._d)
+
+    def __setitem__(self, key, img):
+        with self._lock:
+            self.pop(key)
+            n = self._size(img)
+            self._d[key] = [img, n, time.monotonic()]
+            self.bytes += n
+            self.trim()
+
+    def pop(self, key, default=None):
+        with self._lock:
+            e = self._d.pop(key, None)
+            if e is None:
+                return default
+            self.bytes -= e[1]
+            return e[0]
+
+    def trim(self):
+        with self._lock:
+            if self.bytes <= self.limit:
+                return
+            old = time.monotonic() - self.GRACE
+            for k in list(self._d):
+                e = self._d[k]
+                if self.bytes <= self.limit or e[2] > old:
+                    break                    # дальше — только более свежие
+                if e[1]:                     # «обложки нет» (None) места не занимает — помним
+                    self.pop(k)
+
+    def drop_images(self):
+        """Выбросить все картинки; «обложки нет» — помнить дальше."""
+        with self._lock:
+            for k in [k for k, e in self._d.items() if e[1]]:
+                self.pop(k)
+
+    def forget_missing(self):
+        with self._lock:
+            for k in [k for k, e in self._d.items() if e[0] is None]:
+                self.pop(k)
+
+
+def give_back_memory():
+    """Освобождённое куча Windows придерживает про запас — просим вернуть системе сразу."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Info(ctypes.Structure):                       # HEAP_OPTIMIZE_RESOURCES_INFORMATION
+            _fields_ = [("Version", wintypes.DWORD), ("Flags", wintypes.DWORD)]
+        fn = ctypes.WinDLL("kernel32").HeapSetInformation    # своя копия: argtypes никому не мешают
+        fn.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+        info = Info(1, 0)
+        fn(None, 3, ctypes.byref(info), ctypes.sizeof(info))      # 3 — HeapOptimizeResources, все кучи процесса
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- обложки (в фоне, с кэшем на диске)
 class CoverCache(QObject):
     ready = Signal(str)          # путь трека, чья обложка готова
@@ -237,8 +331,9 @@ class CoverCache(QObject):
     def __init__(self, cache_dir):
         super().__init__()
         self.dir = cache_dir
-        self.mem = {}                # путь → QImage (или None, если обложки нет)
-        self._custom = {}            # путь → своя картинка (или None)
+        self.mem = ImageLRU(32 << 20)       # путь → QImage (или None, если обложки нет)
+        self._custom = ImageLRU(8 << 20)    # путь → своя картинка (или None)
+        self._rev = {}               # путь → сколько раз картинку меняли (готовые картинки пора пересобрать)
         self.queue = []
         self.lock = threading.Lock()
         self.busy = False
@@ -253,7 +348,8 @@ class CoverCache(QObject):
         """Своя картинка трека (поставил пользователь) или None."""
         if not path or path.startswith(("artist:", "ext:")):
             return None
-        if path not in self._custom:
+        img = self._custom.get(path, False)
+        if img is False:
             img = None
             f = libmod.custom_cover_file(self.dir, path)
             if os.path.isfile(f):
@@ -261,7 +357,22 @@ class CoverCache(QObject):
                 if img.isNull():
                     img = None
             self._custom[path] = img
-        return self._custom[path]
+        return img
+
+    def rev(self, path):
+        return self._rev.get(path, 0)
+
+    def _changed(self, path):
+        self._rev[path] = self._rev.get(path, 0) + 1
+
+    def trim(self):
+        self.mem.trim()
+        self._custom.trim()
+
+    def free(self):
+        """Медиатеку закрыли — картинки из памяти долой (на диске они есть, вернутся сразу)."""
+        self.mem.drop_images()
+        self._custom.drop_images()
 
     def set_custom(self, path, img):
         """Поставить (img) или убрать (None) свою картинку трека."""
@@ -282,11 +393,12 @@ class CoverCache(QObject):
             img.save(f, "JPG", 92)
             self._custom[path] = img
             self.mem[path] = img
+        self._changed(path)
         self.ready.emit(path)
 
     def forget_missing(self):
         """Включили поиск в интернете — заново поискать то, чего не было."""
-        self.mem = {k: v for k, v in self.mem.items() if v is not None}
+        self.mem.forget_missing()
 
     def _disk(self, path):
         try:
@@ -300,8 +412,9 @@ class CoverCache(QObject):
         """QImage или None; если ещё не загружена — поставить в очередь (придёт сигнал ready)."""
         if path and path.startswith("ext:"):              # трек Spotify / Яндекса — обложку даёт пульт
             return None
-        if path in self.mem:
-            return self.mem[path]
+        img = self.mem.get(path, False)
+        if img is not False:
+            return img
         with self.lock:
             if path not in self.queue:
                 self.queue.append(path)
@@ -312,6 +425,7 @@ class CoverCache(QObject):
 
     def put(self, path, img):
         self.mem[path] = img
+        self._changed(path)
 
     def _work(self):
         try:
@@ -390,23 +504,26 @@ class CoverCache(QObject):
         return None
 
 
-_PM = {}
+_PM = ImageLRU(32 << 20)        # готовые картинки нужных размеров
 
 
 def cover_pixmap(cache, path, size, seed=""):
     """Готовая картинка нужного размера (с кэшем — перерисовка списков не тормозит)."""
-    img = cache.get(path) if path else None
-    key = (path, size, img.cacheKey() if img is not None else seed)
-    pm = _PM.get(key)
-    if pm is None:
-        if img is None:
-            pm = placeholder(size, seed or path or "")
-        else:
+    if path:                         # уже готова — исходная обложка не нужна (её могло и не остаться в памяти)
+        key = (id(cache), path, size, cache.rev(path))
+        pm = _PM.get(key)
+        if pm is not None:
+            return pm
+        img = cache.get(path)
+        if img is not None:
             pm = QPixmap.fromImage(img.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                                               Qt.TransformationMode.SmoothTransformation)).copy(0, 0, size, size)
-        if len(_PM) > 1500:
-            _PM.clear()
-        _PM[key] = pm
+            _PM[key] = pm
+            return pm
+    key = ("нет", seed or path or "", size)
+    pm = _PM.get(key)
+    if pm is None:
+        pm = _PM[key] = placeholder(size, seed or path or "")
     return pm
 
 
@@ -1888,6 +2005,11 @@ class NowPlaying(QWidget):
             return
         super().mousePressEvent(e)
 
+    def free_memory(self):
+        self._pm = self._pm_key = None
+        self._back = self._back_key = None
+        self._blur = self._blur_key = None
+
     def _cover_pm(self, img, side, seed):
         key = (img.cacheKey() if img is not None else seed, side)
         if key != self._pm_key:
@@ -2506,6 +2628,7 @@ class PlayerBar(QWidget):
         lay.addWidget(vl)
         lay.addWidget(self.vol)
         self._art_key = None
+        self._names = None
 
     REPEAT_TIPS = {"off": "Повтор выключен — список доиграет и остановится",
                    "all": "Повтор списка — после последнего трека снова первый",
@@ -2528,12 +2651,15 @@ class PlayerBar(QWidget):
 
     def sync(self):
         o = self.win.owner
-        fmw = QFontMetrics(pfont(16))
-        self.t.setText(fmw.elidedText(getattr(o, "title", "") or "—", Qt.TextElideMode.ElideRight, 215))
-        self.a.setText(QFontMetrics(pfont(13, bold=False)).elidedText(self.win.now_artist(),
-                                                                      Qt.TextElideMode.ElideRight, 215))
-        self.play.playing = o.is_playing()
-        self.play.update()
+        names = (getattr(o, "title", "") or "—", self.win.now_artist())
+        if names != self._names:                 # sync зовут до 60 раз в секунду — считаем, только когда другое
+            self._names = names
+            self.t.setText(QFontMetrics(pfont(16)).elidedText(names[0], Qt.TextElideMode.ElideRight, 215))
+            self.a.setText(QFontMetrics(pfont(13, bold=False)).elidedText(names[1], Qt.TextElideMode.ElideRight, 215))
+        playing = o.is_playing()
+        if playing != self.play.playing:
+            self.play.playing = playing
+            self.play.update()
         rep = getattr(o, "repeat", "all")
         rep = rep if rep in ("off", "all", "one") else "all"
         shuf = "on" if getattr(o, "shuffle", False) is True else "off"
@@ -3370,6 +3496,7 @@ class LibraryWindow(QWidget):
     """Большое окно «Медиатека». owner — Mp3Widget (плеер)."""
     EDGE = 6
     closed = Signal()
+    FREE_AFTER = 15000               # окно закрыто столько мс — обложки и фоны из памяти убираем
 
     def __init__(self, owner, cache_dir):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
@@ -3383,6 +3510,9 @@ class LibraryWindow(QWidget):
         self.covers.ready.connect(self._cover_ready)
         self.covers.online = self._online_cover
         self.covers.artist_fn = self._online_artist
+        self._trim_t = 0.0
+        self._free_timer = QTimer(self, singleShot=True, interval=self.FREE_AFTER)
+        self._free_timer.timeout.connect(self.free_memory)
         self._online_dir = os.path.join(cache_dir, "online")
         self._online_lock = threading.Lock()
         cfg = lambda k, d=None: owner.cfg.get(k, d) if hasattr(owner, "cfg") else d
@@ -4333,8 +4463,24 @@ class LibraryWindow(QWidget):
         if self.bar._pos_timer.interval() != bar:
             self.bar._pos_timer.setInterval(bar)
 
+    def free_memory(self):
+        """Окна не видно — обложки, мозаики и фоны не нужны. Откроют снова — соберутся с диска за миг."""
+        if self.isVisible() and not self.isMinimized():
+            return
+        self.covers.free()
+        _PM.drop_images()
+        _BG.clear()
+        self.more._MOSAIC.drop_images()
+        self.now.free_memory()
+        give_back_memory()
+
     def tick(self):
         self._pace()
+        if time.monotonic() - self._trim_t > 1.0:           # пролистали много обложек — лишние убрать
+            self._trim_t = time.monotonic()
+            self.covers.trim()
+            _PM.trim()
+            self.more._MOSAIC.trim()
         if self.isMinimized():                              # свёрнуто — ничего не рисуем
             return
         self.bar.sync()
@@ -4377,6 +4523,7 @@ class LibraryWindow(QWidget):
         self.activateWindow()
 
     def showEvent(self, e):
+        self._free_timer.stop()
         self.timer.start()
         super().showEvent(e)
         if not getattr(self, "_styled_native", False):
@@ -4391,6 +4538,7 @@ class LibraryWindow(QWidget):
 
     def hideEvent(self, e):
         self.timer.stop()
+        self._free_timer.start()
         super().hideEvent(e)
 
     def keyPressEvent(self, e):

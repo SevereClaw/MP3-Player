@@ -397,7 +397,7 @@ class Watcher(QObject):
                 self._thumb_want.discard(s["key"])
                 img = QImage.fromData(s["thumb"])
                 if not img.isNull():
-                    self._covers[s["key"]] = img
+                    self._keep_cover(s["key"], img)
                     if self.state and self.state["key"] == s["key"]:
                         self.cover = img
         pick = (next((s for s in sessions if s["playing"]), None)
@@ -443,9 +443,15 @@ class Watcher(QObject):
         img = QImage.fromData(data)
         if img.isNull():
             return
-        self._covers[key] = img
+        self._keep_cover(key, img)
         if self.state and self.state["key"] == key and self.cover is None:
             self.cover = img
+
+    def _keep_cover(self, key, img):
+        """Обложки последних нескольких треков: за вечер их сотни, а нужна одна."""
+        self._covers[key] = img
+        for k in list(self._covers)[:-8]:
+            del self._covers[k]
 
     # --------------------------------------------------------------- текст
     def _lrc_file(self, key):
