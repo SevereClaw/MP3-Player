@@ -14,6 +14,8 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
                                QListWidget, QListWidgetItem, QStackedWidget, QSpinBox, QMessageBox)
 
+from lyrics import place_in
+
 REACTION_MS = 200            # человек жмёт чуть позже, чем звучит строчка
 
 
@@ -294,17 +296,20 @@ class LrcMakerWindow(QWidget):
                 self, "Текст под песню", f"Размечено {s.idx} из {len(s.lines)} строчек. Сохранить так?") \
                 != QMessageBox.StandardButton.Yes:
             return
-        target = os.path.splitext(self.path)[0] + ".lrc"
+        folder = self.o.lrc_save_dir()
+        target = (place_in(folder, self.path, self.artist, self.title_, self.album) if folder
+                  else os.path.splitext(self.path)[0] + ".lrc")
         if os.path.exists(target) and QMessageBox.question(
                 self, "Текст под песню", f"Файл уже есть:\n{target}\n\nЗаменить?") != QMessageBox.StandardButton.Yes:
             return
         body = s.to_lrc(self.title_, self.artist, self.album, max(0, self.o.player.duration()))
         try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w", encoding="utf-8") as f:
                 f.write(body)
         except OSError:
-            alt = os.path.join(os.path.dirname(self.o.settings_path), "lyrics",
-                               os.path.basename(target))
+            alt = place_in(os.path.join(os.path.dirname(self.o.settings_path), "lyrics"),
+                           self.path, self.artist, self.title_, self.album)
             os.makedirs(os.path.dirname(alt), exist_ok=True)
             with open(alt, "w", encoding="utf-8") as f:
                 f.write(body)

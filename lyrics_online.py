@@ -18,6 +18,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from lyrics import place_in
+
 API = "https://lrclib.net/api"
 UA = "MP3Player (https://github.com/SevereClaw/MP3-Player)"
 _TS = re.compile(r"\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]")
@@ -321,8 +323,10 @@ def fetch_lrclib(artist, title, album="", duration_s=0):
     return None, ("есть только текст без таймкодов" if plain else "текст не найден")
 
 
-def save(lrc_text, track_path, artist, title, album="", fallback_dir=None, source="lrclib.net"):
-    """Сохранить рядом с треком («Трек.lrc»); если в папку писать нельзя — в fallback_dir.
+def save(lrc_text, track_path, artist, title, album="", fallback_dir=None, source="lrclib.net",
+         save_dir=None):
+    """Сохранить в save_dir (общая папка для текстов), а без неё — рядом с треком («Трек.lrc»);
+    если туда писать нельзя — в fallback_dir.
     → путь к файлу."""
     head = []
     for tag, val in (("ar", artist), ("ti", title), ("al", album)):
@@ -331,9 +335,10 @@ def save(lrc_text, track_path, artist, title, album="", fallback_dir=None, sourc
     head.append(f"[re:{source}]")
     body = "\n".join(head) + "\n" + lrc_text.strip() + "\n"
     stem = os.path.splitext(os.path.basename(track_path))[0]
-    targets = [os.path.join(os.path.dirname(track_path), stem + ".lrc")]
+    targets = [place_in(save_dir, track_path, artist, title, album) if save_dir
+               else os.path.join(os.path.dirname(track_path), stem + ".lrc")]
     if fallback_dir:
-        targets.append(os.path.join(fallback_dir, stem + ".lrc"))
+        targets.append(place_in(fallback_dir, track_path, artist, title, album))
     last = None
     for p in targets:
         try:

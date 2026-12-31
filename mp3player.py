@@ -9,6 +9,7 @@ import json
 import math
 import random
 import re
+import shutil
 import datetime
 import threading
 import time
@@ -28,7 +29,7 @@ from panels import (SearchPanel, TagEditor, PlaylistPanel, CoverPopup, NowPlayin
                     display_name)
 import eq as eqmod
 from audio_engine import AudioEngine
-from lyrics import load_for_track, load_file, INDEX as LRC_INDEX
+from lyrics import load_for_track, load_file, place_in, INDEX as LRC_INDEX
 from spectrum import Spectrum
 from desktop_keeper import DesktopKeeper
 import winassoc
@@ -1777,6 +1778,7 @@ class Mp3Widget(QWidget):
                 self.show_message("Не скачалось", err or "файл не появился")
             self.update_tray_tip()
             return
+        self.collect_new_lrc(path)
         name = display_name(path)
         if (not self.radio and not self.cfg.get("fav_mode") and self.files
                 and (pkey(folder) == pkey(self.current_folder() or "")
@@ -5258,6 +5260,64 @@ class Mp3Widget(QWidget):
         if box.clickedButton() is copy:
             QApplication.clipboard().setText(text)
 
+    # ------------------------------------------------------------ куда сохранять новые .lrc
+    def lrc_save_dir(self):
+        """Общая папка для новых .lrc; "" — сохранять рядом с треком. По умолчанию — «Музыка\\LRC»."""
+        d = self.cfg.get("lrc_save_dir")
+        if d is None:
+            music = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.MusicLocation)
+            d = os.path.join(music, "LRC") if music else ""
+        return npath(d)
+
+    def pick_lrc_dir(self):
+        cur = self.lrc_save_dir()
+        d = QFileDialog.getExistingDirectory(None, "Куда сохранять тексты (.lrc)",
+                                             cur if os.path.isdir(cur) else os.path.dirname(cur))
+        if d:
+            self.cfg["lrc_save_dir"] = npath(d)
+            self.flash("ТЕКСТЫ → " + (os.path.basename(npath(d)) or npath(d)), 2.5)
+            self.save_later()
+
+    def lrc_dir_near_track(self):
+        self.cfg["lrc_save_dir"] = ""
+        self.flash("ТЕКСТЫ → РЯДОМ С ТРЕКОМ", 2.5)
+        self.save_later()
+
+    def open_lrc_dir(self):
+        d = self.lrc_save_dir() or os.path.dirname(self.loaded_path or "")
+        if not d:
+            self.flash("СНАЧАЛА ВКЛЮЧИ ТРЕК")
+            return
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            self.flash("ПАПКА ТЕКСТОВ НЕДОСТУПНА", 2.5)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+
+    def bind_lrc(self, path, lrc):
+        """Запомнить «трек → .lrc» (файл рядом с треком находится и сам)."""
+        links = self.cfg.setdefault("lrc_links", {})
+        for k in [k for k in links if pkey(k) == pkey(path)]:
+            links.pop(k)
+        if pkey(os.path.dirname(lrc)) != pkey(os.path.dirname(path)):
+            links[npath(path)] = npath(lrc)
+
+    def collect_new_lrc(self, path):
+        """Текст, скачанный вместе с треком, — тоже в общую папку."""
+        lrc, folder = self.dl.new_lrc.pop(npath(path), ""), self.lrc_save_dir()
+        if not lrc or not folder or pkey(folder) == pkey(os.path.dirname(lrc)):
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+            target = place_in(folder, path, reuse=False)
+            shutil.move(lrc, target)
+        except OSError as e:
+            print("lrc в общую папку:", e)               # останется рядом с треком — плеер его найдёт
+            return
+        self.bind_lrc(path, target)
+        self.save_later()
+
     # ------------------------------------------------------------ текст песни: поиск и привязка
     def load_lyrics(self, path, title="", artist=""):
         if not path:
@@ -5731,9 +5791,7 @@ class Mp3Widget(QWidget):
         w.activateWindow()
 
     def on_lrc_made(self, path, lrc):
-        if pkey(os.path.dirname(lrc)) != pkey(os.path.dirname(path)):     # не рядом с треком — привязать
-            links = self.cfg.setdefault("lrc_links", {})
-            links[npath(path)] = npath(lrc)
+        self.bind_lrc(path, lrc)
         (self.cfg.get("lyrics_missing") or {}).pop(pkey(path), None)
         self.cfg["lyrics"] = True
         self.save_later()
@@ -5765,6 +5823,7 @@ class Mp3Widget(QWidget):
         artist, title, album = self.artist, self.title, self.album
         dur = max(0, self.player.duration()) / 1000.0
         fallback = os.path.join(os.path.dirname(self.settings_path), "lyrics")
+        save_dir = self.lrc_save_dir()
         emit = self.lyr_sig.done.emit
 
         def work():
@@ -5775,7 +5834,8 @@ class Mp3Widget(QWidget):
                     return
                 src = ("lyricsify.com" if "lyricsify" in why else "music.163.com" if "NetEase" in why
                        else "lrclib.net")
-                saved = lyrics_online.save(text, path, artist, title, album, fallback, source=src)
+                saved = lyrics_online.save(text, path, artist, title, album, fallback, source=src,
+                                           save_dir=save_dir)
                 emit(path, saved, why, manual)
             except Exception as e:
                 emit(path, "", f"нет связи с сайтами текстов ({type(e).__name__})", manual)
@@ -5795,11 +5855,7 @@ class Mp3Widget(QWidget):
             self.save_later()
             return
         misses.pop(pkey(path), None)
-        if pkey(os.path.dirname(lrc)) != pkey(os.path.dirname(path)):   # не рядом с треком — привязать
-            links = self.cfg.setdefault("lrc_links", {})
-            for k in [k for k in links if pkey(k) == pkey(path)]:
-                links.pop(k)
-            links[npath(path)] = npath(lrc)
+        self.bind_lrc(path, lrc)
         self.save_later()
         if self.loaded_path and pkey(self.loaded_path) == pkey(path):
             self.reload_lyrics(note=False)
@@ -5853,6 +5909,16 @@ class Mp3Widget(QWidget):
                 m.addAction(f"Сбросить скорость (сейчас {int(round(self.lyrics_speed() * 100))} %)",
                             lambda: self.speed_lyrics(None))
             m.addSeparator()
+        d = self.lrc_save_dir()
+        h = m.addAction("Новые тексты сохраняются: " + ((os.path.basename(d) or d) if d else "рядом с треком"))
+        h.setToolTip(d)
+        h.setEnabled(False)
+        m.addAction("    📂  Открыть эту папку", self.open_lrc_dir)
+        m.addAction("    ✎  Выбрать папку…", self.pick_lrc_dir)
+        a = m.addAction("    Сохранять рядом с треком", self.lrc_dir_near_track if d else self.pick_lrc_dir)
+        a.setCheckable(True)
+        a.setChecked(not d)
+        m.addSeparator()
         h = m.addAction("Папки с текстами:")
         h.setEnabled(False)
         for d in self.cfg.get("lyrics_dirs") or []:

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
                                QPushButton, QMenu, QSizePolicy, QApplication)
 
 import library as libmod
+from lyrics import place_in
 
 # ---------------------------------------------------------------- ползунок «куда нажал — туда и встал»
 class SeekSlider(QSlider):
@@ -1867,7 +1868,7 @@ class NowPlaying(QWidget):
                 self.set_picture(path, img)
 
     def set_lyrics_text(self, path, text):
-        """Текст из буфера / файла → свой .lrc для трека (рядом с настройками плеера, трек не трогаем)."""
+        """Текст из буфера / файла → свой .lrc для трека (в папку текстов; без неё — рядом с настройками)."""
         o = self.win.owner
         try:
             dur = o.player.duration() / 1000.0
@@ -1880,11 +1881,19 @@ class NowPlaying(QWidget):
             return
         folder = os.path.join(os.path.dirname(self.win.covers.dir), "lyrics_user")
         f = os.path.join(folder, os.path.basename(libmod.custom_cover_file("", path))[:-4] + ".lrc")
-        try:
-            os.makedirs(folder, exist_ok=True)
-            with open(f, "w", encoding="utf-8") as fh:
-                fh.write(lrc)
-        except OSError:
+        targets = [f]
+        shared = o.lrc_save_dir() if os.path.isabs(path) else ""       # Spotify и т. п. — не файл
+        if shared:                                           # чужие и прежние файлы там не затираем
+            targets.insert(0, place_in(shared, path, reuse=False))
+        for f in targets:
+            try:
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                with open(f, "w", encoding="utf-8") as fh:
+                    fh.write(lrc)
+                break
+            except OSError:
+                continue
+        else:
             self.win.toast("НЕ УДАЛОСЬ СОХРАНИТЬ ТЕКСТ")
             return
         o.link_lrc_file(f)
@@ -2992,7 +3001,12 @@ class SettingsPage(QWidget):
         self.section("ТЕКСТ ПЕСЕН")
         self.toggle("Показывать текст песни", lambda: cfg("lyrics", True), o.toggle_lyrics)
         self.toggle("Искать тексты в интернете", lambda: cfg("lyrics_online", True), o.toggle_lyrics_online,
-                    "Если рядом с треком нет .lrc — найти на lrclib.net")
+                    "Если у трека нет .lrc — найти на lrclib.net")
+        self.actions("Куда сохранять тексты", [("📂 ОТКРЫТЬ", o.open_lrc_dir), ("ВЫБРАТЬ…", o.pick_lrc_dir),
+                                               ("РЯДОМ С ТРЕКОМ", o.lrc_dir_near_track)],
+                     "Новые .lrc складываются в одну папку",
+                     label_get=lambda: "Тексты сохраняются: " + (("папка «" + (os.path.basename(o.lrc_save_dir()) or o.lrc_save_dir())
+                                                                       + "»") if o.lrc_save_dir() else "рядом с треком"))
         self.actions("Свой текст под песню", [("✍ СОЗДАТЬ", o.open_lrc_maker)],
                      "Для того, что играет сейчас: пробелом в такт")
 

@@ -198,3 +198,29 @@ def load_file(path, offset_ms=0):
     except Exception as e:
         print("lrc:", e)
         return None
+
+
+# ------------------------------------------------------------------ общая папка для новых .lrc
+def _same_song(path, stem, artist, title, album):
+    """Файл из общей папки — про эту же песню? («01.lrc» бывает у разных альбомов.)"""
+    try:
+        tags = {k.lower(): v.strip() for k, v in
+                re.findall(r"^\[(ar|ti|al):(.*)\]\s*$", _read_text(path, 4096), re.IGNORECASE | re.MULTILINE)}
+    except OSError:
+        return False
+    if not tags.get("ti"):                     # без тегов верим имени, только если в нём есть название
+        return bool(norm(title)) and norm(title) in norm(stem)
+    return (norm(tags["ti"]) == norm(title) and norm(tags.get("ar")) == norm(artist)
+            and (not tags.get("al") or not album or norm(tags["al"]) == norm(album)))
+
+
+def place_in(folder, track_path, artist="", title="", album="", reuse=True):
+    """Имя для .lrc трека в общей папке: «Трек.lrc», а если занято другой песней — «Трек (2).lrc».
+    reuse — вернуть уже лежащий файл этой же песни."""
+    stem = os.path.splitext(os.path.basename(track_path))[0]
+    n = 1
+    while True:
+        p = os.path.join(folder, stem + (f" ({n})" if n > 1 else "") + ".lrc")
+        if not os.path.exists(p) or (reuse and _same_song(p, stem, artist, title, album)):
+            return p
+        n += 1
