@@ -1,0 +1,64 @@
+name: Tests (no release)
+
+# Те же обязательные тесты, что в build.yml, но до слияния и без сборки и релиза.
+on:
+  pull_request:
+    paths-ignore: ["**.md", "README.txt"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Check that all modules import
+        shell: bash
+        run: |
+          python -c "
+          import glob, importlib
+          for f in sorted(glob.glob('*.py')):
+              if f not in ('launch.py', 'build_info.py'):
+                  print(f, flush=True)
+                  importlib.import_module(f[:-3])
+          "
+
+      - name: Updater self-test (replaces files like a real update)
+        shell: bash
+        run: |
+          python tests/test_updater.py start
+          python tests/test_updater.py check
+
+      # Новый tests/test_*.py подхватывается сам. Тесты, которым нужны чужие сайты, здесь не гоняем:
+      # их сбой не говорит об ошибке в изменении (они остаются в build.yml).
+      - name: All offline tests
+        shell: bash
+        run: |
+          failed=""
+          for t in tests/test_*.py; do
+            case "$t" in
+              */test_updater.py|*/test_release_check.py|*/test_lyrics_online.py|*/test_online_art.py|*/test_streaming_live.py) continue ;;
+            esac
+            echo "::group::$t"
+            timeout 300 python "$t" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "::error::Не прошли:$failed"; exit 1; fi
