@@ -13,7 +13,7 @@ class FakePlayer:
     def duration(self): return 286000
     def setPosition(self, ms): self.pos = ms
 owner = types.SimpleNamespace(cfg={}, lyrics=None, player=FakePlayer(), is_playing=lambda: True,
-                              toggle_play=lambda: None, settings_path="x")
+                              toggle_play=lambda: None, settings_path="x", lrc_save_dir=lambda: "")
 w = lrc_maker.LrcMakerWindow(owner, "C:/m/Кино - Группа крови.mp3", "Группа крови", "Кино", "",
                              mp3player.Mp3Widget.LRC_STYLE)
 w.text.setPlainText("Тёплое место, но улицы ждут\nОтпечатков наших ног\nЗвёздная пыль на сапогах\n"

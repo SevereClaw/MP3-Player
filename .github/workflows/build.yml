@@ -110,6 +110,11 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python tests/test_lyricsify.py
 
+      - name: New lyrics go to one folder
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/test_lrc_folder.py
+
       - name: Seek bar jumps to the click point
         env:
           PYTHONIOENCODING: utf-8

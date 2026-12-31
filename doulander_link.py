@@ -173,25 +173,28 @@ def remove_leftover_thumbnails(thumbs, folder="", keep=()):
 
 
 def tidy_lyrics(path):
-    """«Трек.ru.lrc» → «Трек.lrc» (так его сразу находит плеер)."""
+    """«Трек.ru.lrc» → «Трек.lrc» (так его сразу находит плеер). → путь к новому .lrc или ""."""
     stem = os.path.splitext(path)[0]
     folder, base = os.path.split(stem)
     try:
         names = os.listdir(folder or ".")
     except OSError:
-        return
+        return ""
     cands = [n for n in names if n.startswith(base + ".") and n.lower().endswith(".lrc")
              and n != base + ".lrc"]
     if not cands:
-        return
+        return ""
+    made = ""
     cands.sort(key=lambda n: (0 if ".ru" in n.lower() else 1 if ".en" in n.lower() else 2, n))
     try:
         if not os.path.exists(stem + ".lrc"):          # свой .lrc уже есть — его не трогаем
             os.replace(os.path.join(folder, cands.pop(0)), stem + ".lrc")
+            made = stem + ".lrc"
         for n in cands:
             os.remove(os.path.join(folder, n))
     except OSError:
         pass
+    return made
 
 
 def explain(err, url, proxy, cookies):
@@ -227,6 +230,7 @@ class DoulanderJobs(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.queue = []
+        self.new_lrc = {}                 # скачанный трек → его новый .lrc (плеер уносит в папку текстов)
         self.busy = False
         self.lock = threading.Lock()
         self.proc = None
@@ -279,7 +283,9 @@ class DoulanderJobs(QObject):
             if code == 0 and files:
                 path = files[-1]
                 if s.get("lyrics"):
-                    tidy_lyrics(path)
+                    made = tidy_lyrics(path)
+                    if made:
+                        self.new_lrc[os.path.normpath(path)] = made
                 self.finished.emit(os.path.normpath(path), out_dir, "")
                 return
             low = out.lower()
