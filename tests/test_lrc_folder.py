@@ -14,6 +14,7 @@ app = QApplication(sys.argv)
 import doulander_link  # noqa: E402
 import library_ui  # noqa: E402
 import lrc_maker  # noqa: E402
+import lyrics  # noqa: E402
 import lyrics_online as L  # noqa: E402
 import mp3player  # noqa: E402
 
@@ -84,7 +85,7 @@ check("созданный вручную", os.path.isfile(os.path.join(common, "
       and w.cfg["lrc_links"].get(t3) == os.path.join(common, "Своя.lrc"))
 
 # --- вставка из буфера: прежний файл не затирается
-w.loaded_path = t3
+w.loaded_path, w.title, w.artist = t3, "Своя", "Я"
 page = types.SimpleNamespace(scroll=None, win=types.SimpleNamespace(
     owner=w, toast=print, covers=types.SimpleNamespace(dir=os.path.join(root, "covers"))))
 cls = next(c for c in vars(library_ui).values() if isinstance(c, type) and "set_lyrics_text" in vars(c))
@@ -100,6 +101,68 @@ w.dl.new_lrc[t4] = doulander_link.tidy_lyrics(t4)
 w.collect_new_lrc(t4)
 check("скачанный с треком", os.listdir(os.path.join(root, "D")) == ["Клип.mp3"]
       and w.load_lyrics(t4).source == os.path.join(common, "Клип.lrc"))
+
+# --- трек перенесли: текст находится по исполнителю и названию
+def forget():
+    lyrics.SHARED.listed = 0.0
+
+
+t5 = track("E", "совсем другое имя.mp3")
+w.album = ""
+forget()
+got = w.load_lyrics(t5, "Штиль", "Ария")
+check("перенесённый трек", got and got.source == b, got and got.source)
+check("та же песня другого исполнителя — не берём", w.load_lyrics(t5, "Штиль", "Другой") is None)
+check("название без исполнителя — не берём", lyrics.SHARED.find(common, t5, "", "Штиль") is None)
+w.loaded_path, w.title, w.artist = t5, "Штиль", "Ария"
+w.bind_lrc(t5, b)
+w.unlink_lrc()
+check("отвязанный сам не возвращается", w.lyrics is None and w.lrc_link(t5) == "")
+
+# --- собрать старые
+def put(*parts):
+    p = os.path.join(root, *parts)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(TEXT)
+    return p
+
+
+t6, t6b, t7, t8, t9 = (track("F", "01.mp3"), track("F", "01.flac"), track("G", "Песня.mp3"),
+                       track("H", "Ручная.mp3"), track("I", "Служебная.mp3"))
+put("F", "01.lrc"), put("G", "Lyrics", "Песня.lrc"), put("H", "Ручная.lrc")
+mine = put("мои", "важный.lrc")
+w.cfg["lrc_links"][t8] = mine
+w.cfg["lrc_links"][t9] = put("cfg", "lyrics_user", "abc.lrc")
+w.files = [t6, t6b, t7, t8]
+asked = []
+Q = mp3player.QMessageBox
+Q.question = lambda *a, **k: (asked.append(a[2]), answer)[1]
+
+
+def collect():
+    w.collect_old_lrc()
+    end = time.time() + 5
+    while w._lrc_collecting and time.time() < end:
+        app.processEvents()
+        time.sleep(0.01)
+
+
+before = read(a)
+answer = Q.StandardButton.No
+collect()
+check("отказ — ничего не тронуто", os.path.isfile(os.path.join(root, "F", "01.lrc")) and "4" in asked[0], asked)
+answer = Q.StandardButton.Yes
+collect()
+links = w.cfg["lrc_links"]
+check("перенесены, прежнее не затёрто", not os.path.exists(os.path.join(root, "F", "01.lrc")) and read(a) == before
+      and links[t6] == links[t6b] == os.path.join(common, "01 (3).lrc"), links.get(t6))
+check("из подпапки Lyrics", links.get(t7) == os.path.join(common, "Песня.lrc"))
+check("ручная привязка сохранена", links[t8] == mine and os.path.isfile(mine))
+check("из служебной папки — с именем трека", links[t9] == os.path.join(common, "Служебная.lrc"))
+n = len(asked)
+collect()
+check("второй раз собирать нечего", len(asked) == n)
 
 w.lrc_dir_near_track()
 check("можно вернуть «рядом с треком»", w.lrc_save_dir() == "")

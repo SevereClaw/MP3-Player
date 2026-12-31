@@ -7,6 +7,7 @@
 import hashlib
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -1885,6 +1886,8 @@ class NowPlaying(QWidget):
         shared = o.lrc_save_dir() if os.path.isabs(path) else ""       # Spotify и т. п. — не файл
         if shared:                                           # чужие и прежние файлы там не затираем
             targets.insert(0, place_in(shared, path, reuse=False))
+            if not re.search(r"^\[ti:", lrc, re.IGNORECASE | re.MULTILINE):    # чей текст — узнать, если трек перенесут
+                lrc = "".join(f"[{k}:{v}]\n" for k, v in (("ar", o.artist), ("ti", o.title), ("al", o.album)) if v) + lrc
         for f in targets:
             try:
                 os.makedirs(os.path.dirname(f), exist_ok=True)
@@ -3007,6 +3010,8 @@ class SettingsPage(QWidget):
                      "Новые .lrc складываются в одну папку",
                      label_get=lambda: "Тексты сохраняются: " + (("папка «" + (os.path.basename(o.lrc_save_dir()) or o.lrc_save_dir())
                                                                        + "»") if o.lrc_save_dir() else "рядом с треком"))
+        self.actions("Старые тексты", [("📥 СОБРАТЬ В ПАПКУ", o.collect_old_lrc)],
+                     "Перенести .lrc, которые лежат рядом с треками, — сначала спросит")
         self.actions("Свой текст под песню", [("✍ СОЗДАТЬ", o.open_lrc_maker)],
                      "Для того, что играет сейчас: пробелом в такт")
 

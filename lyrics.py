@@ -11,6 +11,7 @@
 import bisect
 import os
 import re
+import shutil
 import time
 
 _TS = re.compile(r"\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]")
@@ -224,3 +225,108 @@ def place_in(folder, track_path, artist="", title="", album="", reuse=True):
         if not os.path.exists(p) or (reuse and _same_song(p, stem, artist, title, album)):
             return p
         n += 1
+
+
+def _head_tags(path):
+    """Теги (ar, ti, al) из начала .lrc, уже приведённые для сравнения."""
+    tags = {k.lower(): norm(v) for k, v in
+            re.findall(r"^\[(ar|ti|al):(.*)\]\s*$", _read_text(path, 4096), re.IGNORECASE | re.MULTILINE)}
+    return tags.get("ar", ""), tags.get("ti", ""), tags.get("al", "")
+
+
+class SharedFolder:
+    """Поиск в общей папке, когда привязка потерялась (трек перенесли или переименовали).
+    Только уверенное совпадение: чужой текст хуже, чем никакого."""
+    def __init__(self):
+        self.cache = {}                       # путь -> (время изменения, теги); файл читаем один раз
+        self.folder, self.listed = "", 0.0
+
+    def refresh(self, folder, max_age=60.0):
+        if folder == self.folder and time.monotonic() - self.listed < max_age:
+            return self.cache
+        old, new = self.cache, {}
+        try:
+            with os.scandir(folder) as it:
+                for e in it:
+                    if not e.name.lower().endswith(".lrc"):
+                        continue
+                    try:
+                        mt = e.stat().st_mtime
+                        hit = old.get(e.path)
+                        new[e.path] = hit if hit and hit[0] == mt else (mt, _head_tags(e.path))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        self.cache, self.folder, self.listed = new, folder, time.monotonic()
+        return new
+
+    def find(self, folder, track_path, artist, title, album=""):
+        ar, ti, al = norm(artist), norm(title), norm(album)
+        if not folder or not ti:
+            return None
+        stem = os.path.splitext(os.path.basename(track_path))[0].lower()
+        best = None
+        for p, (mt, (far, fti, fal)) in self.refresh(folder).items():
+            same_name = os.path.splitext(os.path.basename(p))[0].lower() == stem
+            if fti:                           # исполнитель неизвестен — нужно ещё и то же имя файла
+                ok = fti == ti and far == ar and (ar or same_name) and not (al and fal and al != fal)
+            else:                             # без тегов — то же имя файла, и в нём есть исполнитель и название
+                ok = same_name and ar and ar in norm(stem) and ti in norm(stem)
+            if ok and os.path.isfile(p):
+                rank = (same_name, bool(al) and al == fal, mt)
+                if best is None or rank > best[0]:
+                    best = (rank, p)
+        return best[1] if best else None
+
+
+SHARED = SharedFolder()
+
+
+# ------------------------------------------------------------------ собрать прежние .lrc в общую папку
+def find_old(tracks, links, folder, own_dirs=()):
+    """Прежние .lrc: рядом с треками (и в подпапке Lyrics) и в служебных папках плеера.
+    → [(файл .lrc, [его треки])]. Привязанное вручную из других мест не трогаем."""
+    def key(p):
+        return os.path.normcase(os.path.normpath(p))
+
+    def inside(p, d):
+        return key(p).startswith(key(d).rstrip("\\/") + os.sep)
+
+    listing, found = {}, {}
+
+    def lrcs(d):
+        if d not in listing:
+            try:
+                listing[d] = {n.lower(): os.path.join(d, n) for n in os.listdir(d) if n.lower().endswith(".lrc")}
+            except OSError:
+                listing[d] = {}
+        return listing[d]
+
+    for t in tracks:
+        if not os.path.isabs(t):
+            continue
+        d, name = os.path.split(t)
+        name = os.path.splitext(name)[0].lower() + ".lrc"
+        p = lrcs(d).get(name) or lrcs(os.path.join(d, "Lyrics")).get(name) or lrcs(os.path.join(d, "lyrics")).get(name)
+        if p and not inside(p, folder):
+            found.setdefault(key(p), (p, []))[1].append(t)
+    for t, p in links.items():
+        if p and any(inside(p, d) for d in own_dirs) and not inside(p, folder) and os.path.isfile(p):
+            found.setdefault(key(p), (p, []))[1].append(t)
+    return list(found.values())
+
+
+def move_old(found, folder):
+    """Перенести в общую папку, ничего там не затирая. → ([(старый, новый, треки)], сколько не удалось)."""
+    done, failed = [], 0
+    for lrc, tracks in found:
+        try:
+            os.makedirs(folder, exist_ok=True)
+            new = place_in(folder, tracks[0], reuse=False)
+            shutil.move(lrc, new)
+            done.append((lrc, new, tracks))
+        except OSError as e:
+            print("перенос .lrc:", lrc, e)
+            failed += 1
+    return done, failed

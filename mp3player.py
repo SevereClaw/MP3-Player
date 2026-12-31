@@ -29,7 +29,7 @@ from panels import (SearchPanel, TagEditor, PlaylistPanel, CoverPopup, NowPlayin
                     display_name)
 import eq as eqmod
 from audio_engine import AudioEngine
-from lyrics import load_for_track, load_file, place_in, INDEX as LRC_INDEX
+from lyrics import load_for_track, load_file, place_in, find_old, move_old, INDEX as LRC_INDEX, SHARED as LRC_SHARED
 from spectrum import Spectrum
 from desktop_keeper import DesktopKeeper
 import winassoc
@@ -641,6 +641,8 @@ class WeeklySignals(QObject):
 
 class LyricsSignals(QObject):
     done = Signal(str, str, str, bool)   # трек, путь к .lrc (или ""), пояснение, вручную ли
+    old_found = Signal(object, str)      # прежние .lrc для переноса, куда
+    old_moved = Signal(object, int)      # перенесённые, сколько не удалось
 
 
 class Mp3Widget(QWidget):
@@ -751,6 +753,10 @@ class Mp3Widget(QWidget):
         # тексты из интернета (lrclib.net)
         self.lyr_sig = LyricsSignals(self)
         self.lyr_sig.done.connect(self.on_lyrics_online)
+        self.lyr_sig.old_found.connect(self.on_old_lrc_found)
+        self.lyr_sig.old_moved.connect(self.on_old_lrc_moved)
+        self._lrc_collecting = False
+        threading.Thread(target=LRC_SHARED.refresh, args=(self.lrc_save_dir(),), daemon=True).start()
         self.lyr_busy = set()
         self.lyr_timer = QTimer(self, singleShot=True, interval=1500)
         self.lyr_timer.timeout.connect(lambda: self.fetch_lyrics_online(manual=False))
@@ -5295,6 +5301,62 @@ class Mp3Widget(QWidget):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(d))
 
+    def collect_old_lrc(self):
+        """Прежние .lrc (рядом с треками) — в общую папку: найти в фоне, спросить, перенести."""
+        folder = self.lrc_save_dir()
+        if not folder or self._lrc_collecting:
+            self.flash("УЖЕ СОБИРАЮ…" if folder else "СНАЧАЛА ВЫБЕРИ ПАПКУ", 2.5)
+            return
+        self._lrc_collecting = True
+        self.flash("📥 ИЩУ СТАРЫЕ ТЕКСТЫ…", 2.5)
+        with self.library.lock:
+            tracks = list(self.library.items)
+        if not self.radio:
+            tracks += self.files
+        tracks = list({pkey(t): npath(t) for t in tracks}.values())
+        links = dict(self.cfg.get("lrc_links") or {})
+        own = [os.path.join(self.data_dir, d) for d in ("lyrics", "lyrics_user")]
+
+        def work():
+            found = []
+            try:
+                found = find_old(tracks, links, folder, own)
+            except Exception as e:
+                print("поиск старых .lrc:", e)
+            self.lyr_sig.old_found.emit(found, folder)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_old_lrc_found(self, found, folder):
+        if not found or QMessageBox.question(
+                None, APP_TITLE, f"Найдено старых текстов: {len(found)}.\n\nПеренести их в папку\n{folder}?\n\n"
+                "Треки останутся на месте, тексты к ним привяжутся.") != QMessageBox.StandardButton.Yes:
+            self._lrc_collecting = False
+            if not found:
+                self.flash("СТАРЫХ ТЕКСТОВ НЕТ", 2.5)
+            return
+        threading.Thread(target=lambda: self.lyr_sig.old_moved.emit(*move_old(found, folder)), daemon=True).start()
+
+    def on_old_lrc_moved(self, done, failed):
+        self._lrc_collecting = False
+        links = self.cfg.setdefault("lrc_links", {})
+        new_of = {pkey(old): npath(new) for old, new, _t in done}
+        for t, p in list(links.items()):
+            if p and pkey(p) in new_of:
+                links[t] = new_of[pkey(p)]
+        have = {pkey(t) for t, p in links.items() if p and os.path.isfile(p)}
+        for _old, new, tracks in done:
+            for t in tracks:
+                if pkey(t) not in have:                  # привязанный вручную другой текст важнее
+                    self.bind_lrc(t, new)
+        self.save_later()
+        if self.loaded_path and not self.radio:
+            self.reload_lyrics(note=False)
+        self.flash(f"📥 ПЕРЕНЕСЕНО: {len(done)}" + (f" · НЕ УДАЛОСЬ: {failed}" if failed else ""), 4.0)
+
+    def lrc_link(self, path):
+        """Привязка трека: путь, "" — отвязан вручную, None — привязки нет."""
+        return next((p for k, p in (self.cfg.get("lrc_links") or {}).items() if pkey(k) == pkey(path)), None)
+
     def bind_lrc(self, path, lrc):
         """Запомнить «трек → .lrc» (файл рядом с треком находится и сам)."""
         links = self.cfg.setdefault("lrc_links", {})
@@ -5325,6 +5387,9 @@ class Mp3Widget(QWidget):
         ly = load_for_track(path, self.cfg.get("lrc_links") or {}, self.cfg.get("lyrics_dirs") or [],
                             title or self.title, artist or self.artist,
                             int((self.cfg.get("lrc_offset") or {}).get(path, 0)))
+        if ly is None and self.lrc_link(path) != "":          # трек перенесли — найти его текст в общей папке
+            p = LRC_SHARED.find(self.lrc_save_dir(), path, artist or self.artist, title or self.title, self.album)
+            ly = load_file(p, int((self.cfg.get("lrc_offset") or {}).get(path, 0))) if p else None
         k = float((self.cfg.get("lrc_speed") or {}).get(path, 1.0) or 1.0)
         if ly is not None and len(ly) and abs(k - 1.0) > 0.001:
             # своя скорость текста: строки сжимаются (быстрее) или растягиваются (медленнее) от первой строки
@@ -5388,7 +5453,7 @@ class Mp3Widget(QWidget):
         links = self.cfg.get("lrc_links") or {}
         hits = [k for k in links if pkey(k) == pkey(self.loaded_path)]
         for k in hits:
-            links.pop(k)
+            links[k] = ""                        # отвязан: сам плеер этот текст больше не вернёт
         if hits:
             self.reload_lyrics()
             self.save_later()
@@ -5810,7 +5875,7 @@ class Mp3Widget(QWidget):
                 self.lyr_sig.done.emit(path, "", lyrics_online.INSTRUMENTAL_WHY, manual)
             return
         if not manual:
-            if not self.cfg.get("lyrics_online", True) or self.lyrics is not None:
+            if not self.cfg.get("lyrics_online", True) or self.lyrics is not None or self.lrc_link(path) == "":
                 return
             miss = (self.cfg.get("lyrics_missing") or {}).get(pkey(path))
             if miss and time.time() - miss < 7 * 24 * 3600:     # недавно не нашли — не долбим сайт
@@ -5882,7 +5947,7 @@ class Mp3Widget(QWidget):
         p = self.loaded_path
         if p:
             if self.lyrics:
-                linked = any(pkey(k) == pkey(p) for k in (self.cfg.get("lrc_links") or {}))
+                linked = bool(self.lrc_link(p))
                 info = m.addAction(("📌 " if linked else "🔍 ") + "Сейчас: " + os.path.basename(self.lyrics.source))
                 info.setToolTip(self.lyrics.source)
             else:
@@ -5895,7 +5960,7 @@ class Mp3Widget(QWidget):
                 m.addAction("✍  Создать текст под эту песню (пробелом в такт)…", self.open_lrc_maker)
             m.addAction("📎  Привязать .lrc к этому треку…   (или перетащи .lrc на плеер)",
                         self.pick_lrc_for_track)
-            if any(pkey(k) == pkey(p) for k in (self.cfg.get("lrc_links") or {})):
+            if self.lrc_link(p):
                 m.addAction("✖  Отвязать .lrc", self.unlink_lrc)
             m.addSeparator()
             off = int((self.cfg.get("lrc_offset") or {}).get(p, 0))
@@ -5915,6 +5980,8 @@ class Mp3Widget(QWidget):
         h.setEnabled(False)
         m.addAction("    📂  Открыть эту папку", self.open_lrc_dir)
         m.addAction("    ✎  Выбрать папку…", self.pick_lrc_dir)
+        if d:
+            m.addAction("    📥  Собрать сюда старые тексты…", self.collect_old_lrc)
         a = m.addAction("    Сохранять рядом с треком", self.lrc_dir_near_track if d else self.pick_lrc_dir)
         a.setCheckable(True)
         a.setChecked(not d)
